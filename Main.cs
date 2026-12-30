@@ -18,8 +18,8 @@ using static SacredEqualizer.Lang;
 
 [assembly: AssemblyTitle("Sacred Equalizer")]
 [assembly: AssemblyProduct("Sacred Equalizer")]
-[assembly: AssemblyVersion("2.1.7.0")]
-[assembly: AssemblyFileVersion("2.1.7.0")]
+[assembly: AssemblyVersion("2.1.8.0")]
+[assembly: AssemblyFileVersion("2.1.8.0")]
 
 namespace SacredEqualizer;
 
@@ -75,7 +75,7 @@ internal sealed class Studio : Window
     readonly DispatcherTimer apply=new() { Interval=TimeSpan.FromMilliseconds(165) };
     Task write=Task.CompletedTask;
     bool reading,closed,changed,writing;
-    bool finishing,suspended;
+    bool finishing,suspended,retryDetection;
     Tray tray;
     DateTime nextScan;
     readonly Border cover;
@@ -180,7 +180,7 @@ internal sealed class Studio : Window
     {
         settings=store??new Settings();
         this.preview=preview;
-        if(preview && previewProfile!=null) { linked=previewProfile; settings.Current=linked.InitialMix(); }
+        if(preview && previewProfile!=null) { linked=previewProfile; settings.Linked=true; settings.Current=linked.InitialMix(); }
         Title="Sacred Equalizer "+Updates.Current; FontFamily=InterfaceFont; Background=page.Background;
         System.Windows.Documents.TextElement.SetFontFamily(page,InterfaceFont);
         WindowStyle=WindowStyle.None; ResizeMode=ResizeMode.CanMinimize;
@@ -216,7 +216,7 @@ internal sealed class Studio : Window
         masterMode.FontSize=12;
         bass.Adjust+=v=>Edit(m=>{ m.LegacyBass=false; m.Bass=v; });
         master.Adjust+=v=>{
-            if(linked!=null && !Mix.SystemDrive && !player.Loaded && v>0 && v>Mix.SystemMaster) ToggleMaster();
+            if(linked!=null && v>0 && (!linked.ModuleReady(Mix) || (!Mix.SystemDrive && !player.Loaded && v>Mix.SystemMaster))) ToggleMaster();
             else Edit(m=>m.Master=v);
         };
         Place(face,analyzer,222,35,600,164);
@@ -376,15 +376,20 @@ internal sealed class Studio : Window
         clock.Tick+=(_,_)=>{ if(loading.Active) return; Transport(); if(!reading && DateTime.UtcNow>=nextScan) ScanMedia(); };
         save.Tick+=(_,_)=>Save(); apply.Tick+=(_,_)=>ApplySystem();
         if(!preview) {
-            try { settings.Load(); } catch(Exception ex) { Loaded+=(_,_)=>Error(ex); }
+            bool settingsRead=true;
+            try { settings.Load(); } catch(Exception ex) { settingsRead=false; Loaded+=(_,_)=>Error(ex); }
             try {
                 linked=LinkedProfile.Detect();
                 if(linked!=null) {
+                    settings.Linked=true;
                     settings.Current=linked.InitialMix();
-                    if(linked.Current.SystemDrive && !(linked.Current.LegacyDrive?MasterModule.LegacyAvailable():MasterModule.Available()))
-                        Loaded+=(_,_)=>Error(new IOException(T("Модуль Sacred Master недоступен. Сбросьте усиление на 0 дБ и подключите модуль заново.")));
                 }
-            } catch(Exception ex) { Loaded+=(_,_)=>Error(ex); }
+            } catch(Exception ex) {
+                retryDetection=ex is IOException io && ProfileFiles.Busy(io);
+                settings.Current.Enabled=false; settings.Current.Master=0;
+                Loaded+=(_,_)=>Error(ex);
+            }
+            Activated+=(_,_)=>{ if(!closed && !connectingMaster && linked!=null) ShowModuleState(); };
             Loaded+=async (_,_)=>{
                 tray??=new Tray(RequestRestore,()=>Dispatcher.BeginInvoke(new Action(Close)));
                 if(linked?.NeedsCorrection==true) {
@@ -412,19 +417,16 @@ internal sealed class Studio : Window
                 meter?.Dispose(); meter=null;
                 foregroundUpdate?.Cancel();
                 var pendingMix=changed?Mix:null;
-                var bypass=linked!=null && !restarting;
-                var data=save.IsEnabled?settings.Snapshot():null;
+                var bypass=(linked!=null || retryDetection) && !restarting;
+                var data=save.IsEnabled || (settings.Linked && settingsRead)?settings.Snapshot():null;
                 save.Stop(); page.IsEnabled=false;
                 await Task.Yield();
                 try {
                     try { await write; }
                     catch(Exception) when(pendingMix!=null || bypass) { /* Still commit the latest edit on exit. */ }
-                    if(bypass) await linked.BypassOnExit(Mix);
-                    else if(pendingMix!=null) await WriteProfile(pendingMix);
-                } catch(Exception ex) {
-                    if(bypass) MessageBox.Show(ex.Message,Title,MessageBoxButton.OK,MessageBoxImage.Warning);
-                    else System.Diagnostics.Trace.WriteLine(ex.Message);
-                }
+                    if(!bypass && pendingMix!=null) await WriteProfile(pendingMix);
+                } catch(Exception ex) { System.Diagnostics.Trace.WriteLine(ex.Message); }
+                if(bypass) await DisableOnExit();
                 if(data!=null) {
                     try { await Task.Run(()=>settings.Save(data)); }
                     catch(Exception ex) { MessageBox.Show(ex.Message,Title,MessageBoxButton.OK,MessageBoxImage.Warning); }
@@ -439,6 +441,21 @@ internal sealed class Studio : Window
         StyleControls();
         Place(page,loading,0,0,page.Width,page.Height);
         Closed+=(_,_)=>loading.Stop();
+    }
+    async Task DisableOnExit()
+    {
+        while(true) {
+            try {
+                // After a startup sharing violation only use a freshly verified
+                // profile and its own controls, never the fallback player mix.
+                var profile=linked??await Task.Run(LinkedProfile.Detect);
+                if(profile!=null) await profile.BypassOnExit(linked!=null?Mix:profile.Current);
+                return;
+            } catch(Exception ex) {
+                string message=T("Не удалось отключить EQ. Повторить попытку? При выборе «Нет» обработка может остаться включённой после выхода.");
+                if(MessageBox.Show(message+"\n\n"+T(ex.Message),Title,MessageBoxButton.YesNo,MessageBoxImage.Warning,MessageBoxResult.Yes)!=MessageBoxResult.Yes) return;
+            }
+        }
     }
     static void SetTip(Button button,string text)
     {
@@ -574,8 +591,27 @@ internal sealed class Studio : Window
                 BeginLoading();
                 await Dispatcher.Yield(DispatcherPriority.Background);
                 if(closed) return;
-                try { Updates.Restart(target,data); restarting=true; Close(); }
-                catch(Exception ex) { EndLoading(); Error(ex); }
+                try {
+                    // Commit the last edit before starting another process. A
+                    // failed write must not be silently discarded on restart.
+                    if(linked!=null && (writing || changed)) {
+                        apply.Stop();
+                        await write;
+                        if(closed || prompt!=null) return;
+                        if(changed) {
+                            changed=false;
+                            await (write=WriteProfile(Mix));
+                        }
+                    }
+                    if(closed || prompt!=null) return;
+                    Updates.Restart(target,data); restarting=true; Close();
+                } catch(Exception ex) {
+                    if(!closed) {
+                        write=Task.CompletedTask;
+                        if(changed) apply.Start();
+                        if(prompt==null) Error(ex);
+                    }
+                } finally { if(!closed) EndLoading(); }
             },acceptLabel:"Перезапустить");
         } catch(Exception ex) {
             if(!closed && prompt==null) Notice("Не удалось обновить",ex is InvalidDataException?ex.Message:"Загрузка не удалась. Проверьте интернет и повторите попытку.");
@@ -733,10 +769,7 @@ internal sealed class Studio : Window
         protect.Content=T("Автокомпенсация: ")+T(Mix.Auto?"вкл.":"выкл.");
         display.Content=T("Визуализатор: ")+T(!analyzer.Live?"график EQ":settings.Dots?"точки":"неон");
         int preamp=PlaybackLevel(Mix);
-        masterMode.Visibility=linked!=null?Visibility.Visible:Visibility.Collapsed;
-        masterMode.Content=T(Mix.LegacyDrive?"Обновить усилитель  ›":!Mix.Enabled?"Обработка отключена":Mix.SystemDrive?"Усилитель Windows: вкл.":"Усилить весь звук  ›");
-        masterMode.Foreground=Ink(Mix.SystemDrive?Accent:Light);
-        SetTip(masterMode,T(Mix.LegacyDrive?"Обновить усилитель  ›":!Mix.Enabled?"Включить обработку":Mix.SystemDrive?"Отключить усилитель":"Подключить усилитель"));
+        ShowModuleState();
         headroom.Text=Mix.Enabled && linked==null && Mix.Reserve>0?T("Компенсация: ")+Signed(-Mix.Reserve)+" "+T("дБ"):"";
         gain.Text=Mix.Enabled?T("Предусиление: ")+Signed(preamp)+" "+T("дБ"):T("Обработка отключена");
         bool warn=settings.VolumeWarnings && Mix.Enabled && Mix.Peak+preamp>0;
@@ -745,6 +778,16 @@ internal sealed class Studio : Window
         caption.Foreground=Ink(warn?"#FFB077":Muted);
         warningToggle.Content=T("Предупреждения о громкости: ")+T(settings.VolumeWarnings?"вкл.":"выкл.");
         warningToggle.Foreground=Ink(settings.VolumeWarnings?Accent:Muted);
+    }
+    void ShowModuleState()
+    {
+        masterMode.Visibility=linked!=null?Visibility.Visible:Visibility.Collapsed;
+        if(linked==null) return;
+        bool missing=!linked.ModuleReady(Mix);
+        masterMode.Content=T(missing?"Модуль недоступен  ›":Mix.LegacyDrive?"Обновить усилитель  ›":!Mix.Enabled?"Обработка отключена":
+            Mix.SystemDrive?(Mix.Master==0?"Усилитель готов · 0 дБ":"Усилитель Windows: вкл."):"Усилить весь звук  ›");
+        masterMode.Foreground=Ink(missing?"#FFB077":Mix.SystemDrive?Accent:Light);
+        SetTip(masterMode,T(missing?"Восстановить усилитель":Mix.LegacyDrive?"Обновить усилитель  ›":!Mix.Enabled?"Включить обработку":Mix.SystemDrive?"Отключить усилитель":"Подключить усилитель"));
     }
     void MarkPresets()
     {
@@ -827,11 +870,14 @@ internal sealed class Studio : Window
     void ToggleMaster()
     {
         if(closed || connectingMaster || linked==null) return;
-        if(!Mix.Enabled && !Mix.LegacyDrive) { Edit(m=>m.Enabled=true); return; }
-        if(Mix.SystemDrive && !Mix.LegacyDrive) { Edit(m=>m.SetSystemDrive(false)); return; }
-        Notice("Подключить усилитель",
-            "Поставьте музыку на паузу и убавьте громкость. Windows запросит установку Sacred Master 2 для Equalizer APO. Усиление начнётся с 0 дБ.",
-            ConnectMaster,acceptLabel:"Подключить",disconnect:Mix.LegacyDrive?()=>Edit(m=>m.SetSystemDrive(false)):null);
+        bool missing=!linked.ModuleReady(Mix);
+        if(!missing && !Mix.LegacyDrive) {
+            if(!Mix.Enabled) { Edit(m=>m.Enabled=true); return; }
+            if(Mix.SystemDrive) { Edit(m=>m.SetSystemDrive(false)); return; }
+        }
+        Notice(missing?"Восстановить усилитель":"Подключить усилитель",
+            "Поставьте музыку на паузу и убавьте громкость. Windows запросит установку Sacred Master 3 для Equalizer APO. Усиление начнётся с 0 дБ.",
+            ConnectMaster,acceptLabel:"Подключить",disconnect:Mix.SystemDrive?()=>Edit(m=>m.SetSystemDrive(false)):null);
     }
     async void ConnectMaster()
     {
@@ -846,7 +892,14 @@ internal sealed class Studio : Window
                 apply.Stop(); changed=false;
                 await (write=WriteProfile(Mix));
             }
-            if(closed || (linked.Current.SystemDrive && !linked.Current.LegacyDrive)) return;
+            if(closed) return;
+            if(linked.Current.DriveVersion==MasterModule.Version) {
+                // Remove any stale positive drive before restoring the DLL.
+                var zero=Mix.Copy(); zero.SetSystemDrive(true);
+                await (write=WriteProfile(zero));
+                if(closed) return;
+                settings.Current=zero; RenderMix(); ScheduleSave();
+            }
             bool ready=await MasterModule.EnsureInstalled();
             if(closed) return;
             if(!ready) throw new IOException(T("Не удалось установить Sacred Master. Проверьте папку Equalizer APO и разрешения Windows."));

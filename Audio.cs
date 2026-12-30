@@ -22,13 +22,14 @@ internal sealed class Mix
     public int Master;
     // Only an explicitly opted-in APO profile can enable the system effect.
     // Never infer it from saved controls or a preset, even at +48 dB.
-    public bool SystemDrive;
-    internal bool LegacyDrive;
+    internal int DriveVersion;
+    public bool SystemDrive=>DriveVersion!=0;
+    internal bool LegacyDrive=>SystemDrive && DriveVersion!=MasterModule.Version;
     public int[] Bands = new int[10];
     public bool Enabled = true;
     public bool Auto = true;
 
-    public Mix Copy() => new Mix { Bass = Bass, LegacyBass=LegacyBass, Bands = (int[])Bands.Clone(), Master = Master, SystemDrive=SystemDrive, LegacyDrive=LegacyDrive, Enabled = Enabled, Auto = Auto };
+    public Mix Copy() => new Mix { Bass = Bass, LegacyBass=LegacyBass, Bands = (int[])Bands.Clone(), Master = Master, DriveVersion=DriveVersion, Enabled = Enabled, Auto = Auto };
     public void Tone(int index)
     {
         Bass = Tones[index][0];
@@ -71,13 +72,13 @@ internal sealed class Mix
     public int SystemMaster => SystemDrive?Master:SystemPreamp-FlatPreamp;
     public int SystemLevel => SystemPreamp+(SystemDrive?Master:0);
     public int LocalBoost => Math.Max(0,Master-SystemMaster);
-    public void SetSystemDrive(bool on) { SystemDrive=on; LegacyDrive=false; Master=0; }
-    public bool SameProfile(Mix other)=>SystemDrive==other.SystemDrive && LegacyDrive==other.LegacyDrive && Encode()==other.Encode();
+    public void SetSystemDrive(bool on) { DriveVersion=on?MasterModule.Version:0; Master=0; }
+    public bool SameProfile(Mix other)=>DriveVersion==other.DriveVersion && LegacyBass==other.LegacyBass && Encode()==other.Encode();
     public void RestoreFavorite(Mix favorite)
     {
         Bass=favorite.Bass;
-        LegacyBass=false;
-        Master=SystemDrive==favorite.SystemDrive && LegacyDrive==favorite.LegacyDrive?favorite.Master:0;
+        LegacyBass=favorite.LegacyBass;
+        Master=DriveVersion==favorite.DriveVersion?favorite.Master:0;
         Auto=favorite.Auto;
         Enabled=favorite.Enabled;
         Bands=(int[])favorite.Bands.Clone();
@@ -112,8 +113,16 @@ internal sealed class Settings
     {
         if (!File.Exists(path)) return;
         var rows = ProfileFiles.Retry(path,()=>File.ReadAllLines(path));
-        Current = Mix.Decode(rows[0]);
-        if (rows.Length > 1 && rows[1].Length>0) Favorite = Mix.Decode(rows[1]);
+        var local=Mix.Decode(rows[0]);
+        // Old snapshots did not distinguish local playback from a system boost.
+        // Only an explicitly local snapshot can restore positive gain on its own.
+        bool knownLocal=rows.Length>3 && rows[3]=="local";
+        if(!knownLocal && (local.Master>0 || rows.Length>3)) {
+            local.Enabled=false;
+            local.Master=0;
+        }
+        Current=local;
+        Favorite=rows.Length>1 && rows[1].Length>0?Mix.Decode(rows[1]):null;
         if(rows.Length>2) {
             var options=rows[2].Split(',');
             if(options.Length>=3) {
@@ -124,14 +133,22 @@ internal sealed class Settings
                 VolumeWarnings=options.Length<5 || options[4]!="0";
                 Locale=options.Length>5 && Lang.Codes.Contains(options[5]) ? options[5] : "en";
                 if(Favorite!=null && options.Length>6) {
-                    Favorite.SystemDrive=options[6] is "system" or "system2";
-                    Favorite.LegacyDrive=options[6]=="system";
+                    Favorite.DriveVersion=options[6] switch { "system"=>1,"system2"=>2,"system3"=>3,_=>0 };
+                    Favorite.LegacyBass=options.Length>7 && options[7]=="shelf";
                 }
             }
         }
     }
-    public string Snapshot() => $"{Current.Encode()}\r\n{Favorite?.Encode()}\r\n{Theme},{Speed},{(Live?1:0)},{(Dots?1:0)},{(VolumeWarnings?1:0)},{Locale}"+
-        (Favorite?.SystemDrive==true?(Favorite.LegacyDrive?",system":",system2"):"");
+    public bool Linked {get;set;}
+    public string Snapshot() {
+        var local=Current.Copy();
+        bool system=Linked || local.SystemDrive;
+        // Even an older player reading just the first line must get a safe fallback.
+        if(system) { local.Enabled=false; local.Master=0; }
+        string version=Favorite?.DriveVersion switch { 1=>"system",2=>"system2",3=>"system3",_=>"local" };
+        return $"{local.Encode()}\r\n{Favorite?.Encode()}\r\n{Theme},{Speed},{(Live?1:0)},{(Dots?1:0)},{(VolumeWarnings?1:0)},{Locale},{version},"+
+            (Favorite?.LegacyBass==true?"shelf":"punch")+"\r\n"+(system?"apo":"local");
+    }
     public void Save(string data)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path));

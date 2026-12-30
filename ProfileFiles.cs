@@ -7,7 +7,7 @@ namespace SacredEqualizer;
 internal static class ProfileFiles
 {
     // File.Replace can report a sharing violation without the destination name.
-    internal static bool Busy(IOException e) => (e.HResult & 0xffff) is 32 or 33;
+    internal static bool Busy(IOException e) => (e.HResult & 0xffff) is 32 or 33 || e.InnerException is IOException inner && Busy(inner);
 
     public static T Retry<T>(string path,Func<T> operation,int retries=4)
     {

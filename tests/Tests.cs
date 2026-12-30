@@ -25,6 +25,7 @@ internal static class Tests
             Program.RegisterAudio();
             TestMigration();
             TestSystemBypass();
+            TestSafeFallback();
             TestMediaAndRecovery();
             TestFileLocks();
             TestVersions();
@@ -397,6 +398,14 @@ internal static class Tests
                 release.GetAwaiter().GetResult();
             }
             Assert(LinkedProfile.Open(dir.FullName,local).Current.Bass==6,"Profile retry after sharing violation");
+            using(var reader=File.OpenRead(profile)) {
+                var release=System.Threading.Tasks.Task.Delay(1100).ContinueWith(_=>reader.Dispose());
+                var pending=link.Current.Copy(); pending.Bass=8;
+                link.BypassOnExit(pending).GetAwaiter().GetResult();
+                release.GetAwaiter().GetResult();
+            }
+            var reopened=LinkedProfile.Open(dir.FullName,local);
+            Assert(!reopened.Current.Enabled && reopened.Current.Bass==8 && File.ReadAllLines(profile).All(l=>l.StartsWith("#")),"Exit retries a persistent lock without losing the latest edit");
             var prefs=new Settings(local);
             prefs.Save(prefs.Snapshot());
             var original=File.ReadAllText(local);
@@ -425,6 +434,30 @@ internal static class Tests
         retry.Failure(); retry.Stable(); Assert(retry.Failure()==2500,"Retry recovery");
         Console.WriteLine("Browser, source selection and output retry tests passed");
     }
+    static void TestSafeFallback()
+    {
+        string file=Path.Combine(Path.GetTempPath(),Guid.NewGuid()+".txt");
+        try {
+            var drive=Mix.Decode("1,1,8,48,12,4,2,-1,-2,-1,0,1,2,1");
+            drive.DriveVersion=3; drive.LegacyBass=true;
+            var prefs=new Settings(file){ Current=drive,Favorite=drive.Copy(),VolumeWarnings=false,Locale="ru" };
+            Settings Reopen() { var s=new Settings(file); s.Load(); return s; }
+            prefs.Save(prefs.Snapshot());
+            var local=Reopen();
+            Assert(!local.Current.Enabled && local.Current.Master==0 && !local.Current.SystemDrive && !local.VolumeWarnings,"No system master in local fallback");
+            Assert(local.Favorite.SameProfile(drive) && drive.Master==48 && drive.Enabled,"Preserve favorite and active mix");
+            local.Current.RestoreFavorite(local.Favorite);
+            Assert(local.Current.Master==0 && !local.Current.SystemDrive,"No system preset gain in local mode");
+            File.WriteAllText(file,drive.Encode()+"\r\n\r\n3,1,1,1,0,ru");
+            var old=Reopen();
+            Assert(!old.Current.Enabled && old.Current.Master==0 && old.Current.Bass==8,"Ambiguous pre-2.1.8 snapshot is safe");
+            prefs.Current=new Mix { Master=5 }; prefs.Save(prefs.Snapshot());
+            Assert(Reopen().Current.Master==5,"Explicit local gain round trip");
+            prefs.Linked=true; prefs.Save(prefs.Snapshot());
+            Assert(Reopen().Current.Master==0 && !Reopen().Current.Enabled,"Linked EQ without module also has safe fallback");
+            Console.WriteLine("Settings migration, system/local gain isolation and favorite curve passed");
+        } finally { File.Delete(file); }
+    }
     static void TestSystemDrive()
     {
         var dir=Directory.CreateDirectory(Path.Combine(Path.GetTempPath(),Guid.NewGuid().ToString("N")));
@@ -440,7 +473,7 @@ internal static class Tests
             using(var resource=typeof(MasterModule).Assembly.GetManifestResourceStream(MasterModule.Name))
             using(var file=File.Create(dll)) resource.CopyTo(file);
             Assert(MasterModule.Matches(dll),"Bundled module matches");
-            LinkedProfile Open()=>LinkedProfile.Open(dir.FullName,null,()=>MasterModule.Matches(dll));
+            LinkedProfile Open()=>LinkedProfile.Open(dir.FullName,null,version=>version==MasterModule.Version && MasterModule.Matches(dll));
             var link=Open();
             var m=link.Current.Copy();
             Assert(!m.SystemDrive && m.SystemMaster==1 && !File.ReadAllText(profile).Contains("VSTPlugin:"),"Old +48 never arms system drive");
@@ -464,7 +497,7 @@ internal static class Tests
             foreach(int level in Enumerable.Range(1,Mix.MaxMaster)) {
                 m=m.Copy(); m.Master=level;
                 string text=LinkedProfile.Format(m);
-                var vst=text.Split('\n').Single(x=>x.StartsWith("VSTPlugin: Library SacredMaster2.dll Drive "));
+                var vst=text.Split('\n').Single(x=>x.StartsWith("VSTPlugin: Library SacredMaster3.dll Drive "));
                 double drive=double.Parse(vst.Split(' ').Last(),CultureInfo.InvariantCulture);
                 Assert(text.IndexOf("GraphicEQ:")<text.IndexOf("VSTPlugin:") && Math.Abs(drive*48-level)<.00001,"System gain routing");
                 Assert(m.SystemLevel==baseline+level && m.SystemPreamp==baseline && m.LocalBoost==0,"No unprotected or double gain");
@@ -472,17 +505,19 @@ internal static class Tests
             link.Apply(m);
             link=Open();
             Assert(link.Current.SystemDrive && link.Current.Master==48 && !link.NeedsCorrection,"Drive profile round trip");
-            var oldDrive=m.Copy(); oldDrive.LegacyDrive=true;
-            var legacyText=LinkedProfile.Format(oldDrive);
-            File.WriteAllText(profile,legacyText);
-            link=Open();
-            Assert(link.Current.LegacyDrive && link.Current.Master==48 && !link.NeedsCorrection && File.ReadAllText(profile)==legacyText,"Read v1 without switching or altering the profile");
-            var upgraded=link.InitialMix();
-            upgraded.SetSystemDrive(true);
-            link.Apply(upgraded);
-            Assert(!Open().Current.LegacyDrive && Open().Current.Master==0 && !File.ReadAllText(profile).Contains("VSTPlugin:"),"Explicit upgrade starts at zero");
-            upgraded.RestoreFavorite(oldDrive);
-            Assert(upgraded.Master==0 && !upgraded.LegacyDrive,"Do not transfer legacy preset gain");
+            foreach(int oldVersion in new[]{1,2}) {
+                var oldDrive=m.Copy(); oldDrive.DriveVersion=oldVersion;
+                string legacyText=LinkedProfile.Format(m).Replace("# Sacred Master 3","# Sacred Master "+oldVersion).Replace("SacredMaster3.dll","SacredMaster"+oldVersion+".dll");
+                File.WriteAllText(profile,legacyText);
+                link=Open();
+                Assert(link.Current.DriveVersion==oldVersion && link.Current.Master==48 && !link.NeedsCorrection && File.ReadAllText(profile)==legacyText,"Read v1/v2 without switching or altering the profile");
+                var upgraded=link.InitialMix();
+                upgraded.SetSystemDrive(true);
+                link.Apply(upgraded);
+                Assert(Open().Current.DriveVersion==3 && Open().Current.Master==0 && !File.ReadAllText(profile).Contains("VSTPlugin:"),"Explicit upgrade starts at zero");
+                upgraded.RestoreFavorite(oldDrive);
+                Assert(upgraded.Master==0 && !upgraded.LegacyDrive,"Do not transfer legacy preset gain");
+            }
             link.Apply(m);
             var pending=m.Copy(); pending.Bass=8;
             link.BypassOnExit(pending).GetAwaiter().GetResult();
@@ -501,6 +536,13 @@ internal static class Tests
             File.WriteAllText(dll,"other");
             try { link.Apply(m); throw new Exception("Mismatched module accepted"); } catch(IOException) { }
             Assert(File.ReadAllText(profile)==LinkedProfile.Format(off),"Keep bypass if module is missing or changed");
+            var missing=new Studio(true,new Settings(settings){Locale="ru"},link);
+            var missingView=(Canvas)missing.Preview;
+            var button=EqPanels((Canvas)missingView.Children[0]).First().Children.OfType<Button>().Single(b=>(string)b.Content=="Модуль недоступен  ›");
+            button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            ClickPrompt(missingView,"Отмена");
+            missing.Close();
+            Assert(File.ReadAllText(profile)==LinkedProfile.Format(off),"Cancelling module recovery preserves profile");
             m.SetSystemDrive(false); link.Apply(m);
             Assert(!Open().Current.SystemDrive && !File.ReadAllText(profile).Contains("VSTPlugin:") && File.ReadAllText(config)==include,"Disconnect without changing config.txt");
             Console.WriteLine("System master: 48 steps, zero start, preset migration, no double gain, bypass and missing module passed");
@@ -552,6 +594,10 @@ internal static class Tests
             mix.Bass=9; File.WriteAllText(legacy,mix.Encode());
             var link=LinkedProfile.Open(folder.FullName,legacy);
             Assert(link.Current.Bass==5 && link.Current.Preamp==-18 && File.ReadAllText(profile)==original,"Preserve live levels");
+            var legacyCurve=link.Current.Copy();
+            link.BypassOnExit(legacyCurve).GetAwaiter().GetResult();
+            link=LinkedProfile.Open(folder.FullName,legacy);
+            Assert(!link.Current.Enabled && link.Current.LegacyBass && link.Current.GainAtBand(0)==legacyCurve.GainAtBand(0),"Preserve shelf after bypass and restart");
             link.Apply(mix);
             Assert(LinkedProfile.Open(folder.FullName,legacy).Current.Bass==9,"System profile round trip");
             var old=Mix.Decode("1,1,0,24,12,4,2,-1,-2,-1,0,1,2,1");

@@ -52,13 +52,16 @@ static double music(int db,bool dense=false) {
 int main() {
     const int rates[]={44100,48000,96000,192000};
     const int gains[]={0,1,3,6,12,24,48};
-    double previous=0;
+    double previous=0, previousDense=0;
     for(int db:gains) {
         if(db==0) continue; // At 0 dB APO bypasses the module entirely.
         const double measured=music(db);
         const double compressed=music(db,true);
         std::printf("Master %d: music RMS %+.3f dB, compressed %+.3f dB\n",db,measured,compressed);
         assert(std::isfinite(compressed) && compressed<3 && compressed>-3);
+        assert(compressed>previousDense);
+        if(db==48) assert(compressed>previousDense+.5);
+        previousDense=compressed;
         if(db>=3) assert(measured>previous+.5);
         if(db==24) assert(measured>5);
         previous=measured;
@@ -88,6 +91,13 @@ int main() {
         }
         double measured=20*std::log10(a[255]/.001);
         assert(std::abs(measured-db)<.001);
+        if(db==0) {
+            left[0]=1; right[0]=-.99f;
+            p->render(p,in,out,1);
+            assert(a[0]==left[0] && b[0]==right[0]);
+            p->dispatch(p,1,0,0,nullptr,0);
+            continue;
+        }
         left[0]=1; right[0]=-.25f;
         left[1]=std::numeric_limits<float>::infinity(); right[2]=std::numeric_limits<float>::quiet_NaN();
         left[3]=std::numeric_limits<float>::max();
@@ -96,10 +106,31 @@ int main() {
         for(int i=0;i<256;i++) assert(std::abs(left[i])<=.790001f && std::abs(right[i])<=.790001f);
         if(rate==48000) std::printf("%d dB: quiet signal %+.3f dB, transient %.5f\n",db,measured,left[0]);
         std::memset(left,0,sizeof(left)); std::memset(right,0,sizeof(right));
-        for(int i=0;i<rate;i+=256) p->render(p,in,out,256);
+        for(int i=0;i<3*rate;i+=256) p->render(p,in,out,256);
         left[0]=.001f;
         p->render(p,in,out,256);
         assert(a[0]<=.001001f && b[0]==0);
+        if(db==48) {
+            for(int i=0;i<256;i++) left[i]=.001f;
+            for(int burst=0;burst<4;burst++) {
+                for(int i=0;i<rate*.4;i+=256) p->render(p,in,out,256);
+                if(burst==3) assert(a[255]>.007f);
+                std::memset(left,0,sizeof(left));
+                for(int i=0;i<rate*.6;i+=256) p->render(p,in,out,256);
+                for(int i=0;i<256;i++) left[i]=.001f;
+            }
+            for(int i=0;i<256;i++) left[i]=.1f;
+            for(int i=0;i<rate*5;i+=256) p->render(p,in,out,256);
+            p->set(p,0,6/48.f);
+            for(int i=0;i<rate*.05;i+=256) {
+                p->render(p,in,out,256);
+                for(float v:a) assert(v>.19f && v<=.790001f);
+            }
+            assert(std::abs(a[255]-.199526f)<.0001f);
+            p->set(p,0,0);
+            p->render(p,in,out,256);
+            assert(a[0]==left[0]);
+        }
         p->dispatch(p,72,0,0,nullptr,0);
         p->dispatch(p,12,0,0,nullptr,0);
         p->dispatch(p,1,0,0,nullptr,0);
