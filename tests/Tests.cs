@@ -54,8 +54,12 @@ internal static class Tests
             Assert(mix.Risk && mix.GainAtBand(0)==24,"Bass boost");
             Console.WriteLine("EQ tests passed");
             var app = new Application();
+            TestSaveButton();
+            TestVolumeCancel();
+            TestWarningPreference();
             Icon();
             var window=new Studio(true);
+            Assert(Art.Accent==Art.Themes[Art.Pink],"Default pink accent");
             var view=(Canvas)window.Preview;
             var surface=view.Children.OfType<Canvas>().First();
             var face=(Canvas)surface.Children.OfType<Border>().First(b=>b.Child is Canvas).Child;
@@ -73,11 +77,25 @@ internal static class Tests
             var power=surface.Children.OfType<Button>().Single(b=>(string)b.ToolTip=="Выключить обработку");
             var sections=surface.Children.OfType<Border>().Where(b=>b.Child is Canvas).ToArray();
             power.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert(sections.All(b=>b.Opacity==1),"No gain change before accepting");
+            Capture(view,"bin/Tests/volume.png");
+            ClickPrompt(view,"Разрешить до выхода");
             Assert(sections.Length==2 && sections.All(b=>b.Opacity<.5) && power.Opacity==1,"Bypass dims EQ panels only");
             Capture(view,"bin/Tests/bypass.png");
             power.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             Assert(sections.All(b=>b.Opacity==1),"Restore EQ brightness");
+            power.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert(surface.IsEnabled && sections.All(b=>b.Opacity<.5),"Repeated jumps share session approval");
+            power.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            var presetsButton=surface.Children.OfType<Button>().Single(b=>b.Content.ToString().StartsWith("Пресеты"));
+            presetsButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            var presets=view.Children.OfType<Canvas>().ElementAt(1);
+            Assert(presets.Visibility==Visibility.Visible && view.Children.OfType<Canvas>().Last().Visibility==Visibility.Collapsed,"Separate preset drawer");
+            Assert(presets.Children.OfType<TextBlock>().Count(t=>t.Text=="✓" && t.Visibility==Visibility.Visible)==1,"Selected preset");
+            Capture(view,"bin/Tests/presets.png");
+            window.ShowDrawer(false);
             window.ShowDrawer(true);
+            Assert(presets.Visibility==Visibility.Collapsed,"Settings hide presets");
             Capture(view,"bin/Tests/setup.png");
             var drawer=view.Children.OfType<Canvas>().Last();
             foreach(string tip in new[]{"Медленно","Сиреневый","Быстро"})
@@ -89,6 +107,61 @@ internal static class Tests
             return 0;
         }
         catch(Exception ex) { Console.Error.WriteLine(ex); return 1; }
+    }
+    static void ClickPrompt(Canvas view,string label)
+    {
+        var dialog=(Canvas)((Border)((Border)view.Children[view.Children.Count-1]).Child).Child;
+        dialog.Children.OfType<Button>().Single(b=>(string)b.Content==label).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+    }
+    static void TestVolumeCancel()
+    {
+        var settings=new Settings();
+        var window=new Studio(true,settings);
+        var view=(Canvas)window.Preview;
+        var surface=(Canvas)view.Children[0];
+        var power=surface.Children.OfType<Button>().Single(b=>(string)b.ToolTip=="Выключить обработку");
+        int count=view.Children.Count;
+        void Click(Button b)=>b.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Click(power); ClickPrompt(view,"Отмена");
+        Assert(settings.Current.Enabled && view.Children.Count==count,"Cancel keeps current mix");
+        Click(power);
+        var drawer=view.Children.OfType<Canvas>().Last();
+        Assert(settings.Current.Enabled && drawer.Visibility==Visibility.Visible && view.Children.Count==count,"Do not prompt twice after cancellation");
+        Click(drawer.Children.OfType<Button>().Single(b=>(string)b.Content=="Разрешить усиление до выхода"));
+        window.ShowDrawer(false); Click(power);
+        Assert(!settings.Current.Enabled && view.Children.Count==count,"Grant from settings");
+        window.Close();
+        Console.WriteLine("Volume cancellation and session override passed");
+    }
+    static void TestWarningPreference()
+    {
+        string file=Path.Combine(Path.GetTempPath(),Guid.NewGuid().ToString("N")+".txt");
+        try {
+            File.WriteAllText(file,new Settings().Current.Encode()+"\r\n\r\n3,1,1,0");
+            var prefs=new Settings(file); prefs.Load();
+            Assert(prefs.VolumeWarnings,"Older settings keep warnings enabled");
+            for(int pass=0;pass<2;pass++) {
+                var window=new Studio(true,prefs);
+                var view=(Canvas)window.Preview;
+                var surface=(Canvas)view.Children[0];
+                var drawer=view.Children.OfType<Canvas>().Last();
+                window.ShowDrawer(true);
+                var toggle=drawer.Children.OfType<Button>().Single(b=>b.Content.ToString().StartsWith("Предупреждения о громкости:"));
+                toggle.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                window.ShowDrawer(false);
+                window.Close();
+                prefs=new Settings(file); prefs.Load();
+                Assert(prefs.VolumeWarnings==(pass==1),"Remember warning preference across sessions");
+                var reopened=new Studio(true,prefs);
+                surface=(Canvas)((Canvas)reopened.Preview).Children[0];
+                var power=surface.Children.OfType<Button>().Single(b=>(string)b.ToolTip=="Выключить обработку");
+                power.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Assert(prefs.Current.Enabled==prefs.VolumeWarnings,"Only apply the jump immediately when warnings are off");
+                reopened.Close();
+                prefs.Load();
+            }
+            Console.WriteLine("Persistent volume warnings off/on passed");
+        } finally { File.Delete(file); }
     }
     static void TestMigration()
     {
@@ -109,6 +182,27 @@ internal static class Tests
             try { link.Apply(new Mix()); throw new Exception("External edit lost"); } catch(IOException) { }
             Assert(File.ReadAllText(profile)=="# external","Conflict protection");
         } finally { folder.Delete(true); }
+    }
+    static void TestSaveButton()
+    {
+        string file=Path.Combine(Path.GetTempPath(),Guid.NewGuid().ToString("N")+".txt");
+        var window=new Studio(true,new Settings(file));
+        try {
+            window.ShowDrawer(true,true);
+            var drawer=((Canvas)window.Preview).Children.OfType<Canvas>().ElementAt(1);
+            Button Find(string title)=>drawer.Children.OfType<Button>().Single(b=>b.Content.ToString()==title);
+            void Click(Button b)=>b.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            var button=Find("Сохранить");
+            Click(button);
+            var loaded=new Settings(file); loaded.Load();
+            Assert(loaded.Favorite.Matches(1) && (string)button.Content=="Сохранено","Save and reload");
+            Click(Find("Глубина")); Click(button);
+            loaded.Load();
+            Assert(loaded.Favorite.Matches(1) && (string)button.Content=="Заменить?","Protect old favorite");
+            Click(button); loaded.Load();
+            Assert(loaded.Favorite.Matches(2) && drawer.Visibility==Visibility.Visible && window.WindowState==WindowState.Normal,"Save in place");
+            Console.WriteLine("Preset save, confirmation and reload passed");
+        } finally { window.Close(); File.Delete(file); }
     }
     static void Capture(FrameworkElement view,string path)
     {
@@ -132,8 +226,9 @@ internal static class Tests
         foreach(int size in sizes)
         {
             var art=new DrawingVisual();
-            using(var dc=art.RenderOpen()) { dc.PushTransform(new ScaleTransform(size/64.0,size/64.0)); Art.Logo(dc); dc.Pop(); }
+            using(var dc=art.RenderOpen()) { dc.PushTransform(new ScaleTransform(size/64.0,size/64.0)); Art.Logo(dc,size<=24); dc.Pop(); }
             var data=Png(art,size,size);
+            File.WriteAllBytes($"bin/Tests/icon-{size}.png",data);
             file.Write((byte)size); file.Write((byte)size); file.Write((short)0);
             file.Write((short)1); file.Write((short)32); file.Write(data.Length); file.Write(offset);
             long pos=file.BaseStream.Position; file.BaseStream.Position=offset; file.Write(data);

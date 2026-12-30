@@ -61,13 +61,17 @@ internal sealed class Mix
 
 internal sealed class Settings
 {
-    readonly string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SacredEqualizer", "player.txt");
+    readonly string path;
     public Mix Current = new Mix();
     public Mix Favorite;
-    public int Theme,Speed=1;
+    public int Theme=Art.Pink,Speed=1;
     public bool Live=true;
     public bool Dots;
-    public Settings() { Current.Tone(1); }
+    public bool VolumeWarnings=true;
+    public Settings(string file=null) {
+        path=file??Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"SacredEqualizer","player.txt");
+        Current.Tone(1);
+    }
     public void Load()
     {
         if (!File.Exists(path)) return;
@@ -81,10 +85,11 @@ internal sealed class Settings
                 if(int.TryParse(options[1],out int speed) && speed>=0 && speed<=2) Speed=speed;
                 Live=options[2]!="0";
                 Dots=options.Length>3 && options[3]=="1";
+                VolumeWarnings=options.Length<5 || options[4]!="0";
             }
         }
     }
-    public string Snapshot() => $"{Current.Encode()}\r\n{Favorite?.Encode()}\r\n{Theme},{Speed},{(Live?1:0)},{(Dots?1:0)}";
+    public string Snapshot() => $"{Current.Encode()}\r\n{Favorite?.Encode()}\r\n{Theme},{Speed},{(Live?1:0)},{(Dots?1:0)},{(VolumeWarnings?1:0)}";
     public void Save(string data)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path));

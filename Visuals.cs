@@ -12,8 +12,9 @@ namespace SacredEqualizer;
 internal static class Art
 {
     public static readonly string[] Themes={"#64E5D5","#78BBFF","#B99BFF","#FF92C7","#FFA875","#F7D674","#E5E8F0"};
-    public static string Accent=Themes[0];
-    public static string Shade=>Accent==Themes[0]?"#A994FF":"#C0"+Accent.Substring(1);
+    public const int Pink=3;
+    public static string Accent=Themes[Pink];
+    public static string Shade=>Accent==Themes[Pink]?"#D679FF":Accent==Themes[0]?"#A994FF":"#C0"+Accent.Substring(1);
     static readonly Dictionary<string,SolidColorBrush> palette = new();
     public static Color Color(string hex) => (Color)ColorConverter.ConvertFromString(hex);
     public static SolidColorBrush Ink(string hex)
@@ -33,10 +34,16 @@ internal static class Art
             size, Ink(color), 1.0);
         dc.DrawText(f, new Point(x - f.Width / 2, y - f.Height / 2));
     }
-    public static void Logo(DrawingContext dc)
+    public static void Logo(DrawingContext dc, bool small=false)
     {
-        var pen = Stroke(Gradient(Accent, Shade,32),7);
-        dc.DrawGeometry(null,pen,Geometry.Parse("M 4,34 L 13,34 23,11 26,50 38,15 41,54 51,30 60,30"));
+        // Keep both valleys open at taskbar sizes. Round joins avoid a sharp miter at the peaks.
+        var wave=Geometry.Parse("M 6,34 H 12 Q 13.5,34 14.3,32.2 L 22,11 25.5,47 38.5,17 42,53 49.7,31.8 Q 50.5,30 52,30 H 58");
+        var color=Gradient("#FF9DCE","#915AFF",54);
+        color.GradientStops.Add(new GradientStop(Color("#FF57AD"),.34));
+        color.GradientStops.Add(new GradientStop(Color("#CE52F5"),.67));
+        var pen=Stroke(color,small?7.2:6.5);
+        pen.LineJoin=PenLineJoin.Round;
+        dc.DrawGeometry(null,pen,wave);
     }
 }
 
@@ -45,7 +52,7 @@ internal sealed class Mark : FrameworkElement
     protected override void OnRender(DrawingContext dc)
     {
         dc.PushTransform(new ScaleTransform(ActualWidth/64,ActualHeight/64));
-        Art.Logo(dc);
+        Art.Logo(dc,ActualWidth<=24);
         dc.Pop();
     }
 }
