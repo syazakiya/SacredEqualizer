@@ -16,6 +16,7 @@ internal sealed class LinkedProfile
     readonly string path,config;
     string last;
     public Mix Current {get; private set;}
+    public bool NeedsCorrection {get; private set;}
     public static LinkedProfile Detect()
     {
         string folder=Registry.GetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\EqualizerAPO","ConfigPath",null) as string;
@@ -45,25 +46,35 @@ internal sealed class LinkedProfile
         var state=last.Split('\n').FirstOrDefault(l=>l.StartsWith(State,StringComparison.Ordinal));
         string saved=state==null ? File.ReadLines(legacy).FirstOrDefault() : state.Substring(State.Length).Trim();
         if(saved==null) throw new InvalidDataException("Нет сохранённых настроек системного профиля.");
-        var mix=Mix.Decode(saved);
-        if(last!=Format(mix,state!=null)) {
+        var mix=Mix.Decode(saved,preserveLegacyMaster:true);
+        bool Matches(Mix m) {
+            m.LegacyBass=false;
+            if(last==Format(m,state!=null)) return true;
+            m.LegacyBass=m.Bass>0;
+            return last==Format(m,state!=null) || last==Render(m,state!=null,m.Master-m.Reserve);
+        }
+        if(!Matches(mix)) {
+            if(state!=null) throw new InvalidDataException("Системный профиль изменён другой программой. Автоматическая запись отключена.");
             // A v1 session can leave the settings one drag step ahead of the audio file.
             Mix found=null;
             for(int b=0;b<=24 && found==null;b++) {
                 var candidate=mix.Copy(); candidate.Bass=b;
-                if(Format(candidate,false)==last) found=candidate;
+                if(Matches(candidate)) found=candidate;
             }
             mix=found??throw new InvalidDataException("Системный профиль изменён другой программой. Автоматическая запись отключена.");
         }
+        if(mix.Master<0 || last!=Format(mix,state!=null)) mix.Master=0;
+        NeedsCorrection=mix.Enabled && last!=Format(mix,state!=null);
         Current=mix;
     }
-    internal static string Format(Mix m,bool includeState=true)
+    internal static string Format(Mix m,bool includeState=true) => Render(m,includeState,m.SystemPreamp);
+    static string Render(Mix m,bool includeState,int preamp)
     {
         var text=new StringBuilder(Header);
         if(!m.Enabled) text.AppendLine("# Bypass");
         else {
             text.AppendLine("Device: all").AppendLine("Stage: post-mix").AppendLine("Channel: all");
-            text.AppendLine($"Preamp: {m.Preamp} dB");
+            text.AppendLine($"Preamp: {preamp} dB");
             if(m.Bass!=0 || m.Bands.Any(v=>v!=0)) {
                 var points=Mix.Knots.Select((hz,i)=>hz+" "+m.Gain(i).ToString("0.##",CultureInfo.InvariantCulture));
                 text.AppendLine("GraphicEQ: "+string.Join("; ",points));
@@ -80,6 +91,6 @@ internal sealed class LinkedProfile
             if(!Linked(config) || (File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0 || File.ReadAllText(path)!=last)
                 throw new IOException("Системный профиль изменился. Перезапустите Sacred Equalizer для синхронизации.");
         });
-        last=text; Current=mix;
+        last=text; Current=mix; NeedsCorrection=false;
     }
 }

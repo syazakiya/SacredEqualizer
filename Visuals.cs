@@ -98,7 +98,7 @@ internal sealed class Fader : FrameworkElement
     public Fader(string name, bool dial = false, bool bass = false, int index=0)
     {
         this.dial = dial; this.bass = bass; captionKey = name;
-        min = bass ? 0 : dial ? -24 : -12; max = dial ? 24 : 12;
+        min = dial ? 0 : -12; max = dial ? (bass ? 24 : Mix.MaxMaster) : 12;
         band=index;
         Width = dial ? 242 : 82; Height = dial ? 222 : 204;
         Focusable = true; Cursor = Cursors.ScrollNS;
@@ -210,7 +210,7 @@ internal sealed class Fader : FrameworkElement
             Art.Label(dc,Art.Signed(value),28,"#FFFFFF",121,94,true);
             Art.Label(dc,Lang.T("дБ"),12,"#BDC2D7",121,120);
             Art.Label(dc,Art.Signed(min),11,"#ABB0C8",82,153);
-            Art.Label(dc,"+24",11,"#ABB0C8",160,153);
+            Art.Label(dc,Art.Signed(max),11,"#ABB0C8",160,153);
             Art.Label(dc,caption,15,"#F5F6FF",121,179,true);
         }
         else

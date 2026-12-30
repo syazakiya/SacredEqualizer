@@ -24,6 +24,7 @@ internal static class Tests
             CultureInfo.CurrentCulture = new CultureInfo("ru-RU");
             Program.RegisterAudio();
             TestMigration();
+            TestMediaAndRecovery();
             TestFileLocks();
             TestVersions();
             Assert(MediaRemote.Priority("Spotify.exe",true)>MediaRemote.Priority("WebView.exe",true),"Media priority");
@@ -46,7 +47,7 @@ internal static class Tests
                 for(int b=0;b<=24;b++)
                 {
                     mix.Bass=b;
-                    Assert(!mix.Risk && mix.GainAtBand(0)==b+mix.Bands[0] && mix.GainAtBand(9)==mix.Bands[9],"Compensation");
+                    Assert(!mix.Risk && mix.GainAtBand(0)>=mix.Bands[0] && mix.GainAtBand(9)==mix.Bands[9],"Compensation");
                     Assert(mix.Encode()==Mix.Decode(mix.Encode()).Encode(),"Round trip");
                 }
             }
@@ -55,7 +56,19 @@ internal static class Tests
             mix.Enabled=false;
             Assert(!mix.Risk,"Bypass");
             mix.Enabled=true;mix.Master=0;mix.Bass=24;mix.Auto=false;
-            Assert(mix.Risk && mix.GainAtBand(0)==24,"Bass boost");
+            Assert(mix.Risk && mix.GainAtBand(1)==24,"Bass boost");
+            for(int bass=0;bass<=24;bass++) {
+                var sweep=new Mix { Bass=bass };
+                for(int band=0;band<3;band++) {
+                    double previous=double.NegativeInfinity;
+                    for(int level=-12;level<=12;level++) {
+                        sweep.Bands[band]=level;
+                        double gain=sweep.GainAtBand(band);
+                        Assert(gain>=previous && sweep.SystemPreamp+sweep.Peak<=0,"Bass and manual fader interaction");
+                        previous=gain;
+                    }
+                }
+            }
             Console.WriteLine("EQ tests passed");
             var app = new Application();
             foreach(var weight in new[]{FontWeights.Normal,FontWeights.SemiBold}) {
@@ -78,8 +91,8 @@ internal static class Tests
             var surface=view.Children.OfType<Canvas>().First();
             var face=EqPanels(surface).First();
             var dials=face.Children.OfType<Fader>().ToArray();
-            Assert(dials[0].Drag(0,50,false)==10 && dials[1].Drag(0,-37.5,false)==-10,"Normal drag");
-            Assert(dials[0].Drag(0,36,true)==3 && dials[1].Drag(0,1000,false)==24,"Precision and clamping");
+            Assert(dials[0].Drag(0,50,false)==10 && dials[1].Drag(0,-37.5,false)==0,"Master floor");
+            Assert(dials[0].Drag(0,36,true)==3 && dials[1].Drag(0,1000,false)==48 && dials[1].Drag(48,-37.5,false)==38,"Precision and clamping");
             var spectrum=face.Children.OfType<Analyzer>().Single();
             var demo=new float[]{.32f,.64f,.82f,.74f,.46f,.42f,.55f,.7f,.92f,.79f,.6f,.47f,.37f,.42f,.56f,.54f,.69f,.38f,.22f,.34f,.43f,.52f,.77f,.7f,.47f,.26f,.52f,.44f,.37f,.45f,.64f,.69f,.78f,.51f,.45f,.73f,.61f,.36f,.32f,.4f};
             spectrum.Source=()=>demo;
@@ -93,13 +106,15 @@ internal static class Tests
             power.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             Assert(sections.All(b=>b.Opacity==1),"No gain change before accepting");
             Capture(view,"bin/Tests/volume.png");
-            ClickPrompt(view,"Разрешить до выхода");
+            ClickPrompt(view,"Применить");
             Assert(sections.Length==2 && sections.All(b=>b.Opacity<.5) && power.Opacity==1,"Bypass dims EQ panels only");
             Capture(view,"bin/Tests/bypass.png");
             power.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             Assert(sections.All(b=>b.Opacity==1),"Restore EQ brightness");
             power.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            Assert(surface.IsEnabled && sections.All(b=>b.Opacity<.5),"Repeated jumps share session approval");
+            Assert(!surface.IsEnabled && sections.All(b=>b.Opacity==1),"Large frequency jumps require separate consent");
+            ClickPrompt(view,"Применить");
+            Assert(surface.IsEnabled && sections.All(b=>b.Opacity<.5),"Confirmed bypass");
             power.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             var presetsButton=surface.Children.OfType<Button>().Single(b=>b.Content.ToString().StartsWith("Пресеты"));
             presetsButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
@@ -216,7 +231,7 @@ internal static class Tests
     }
     static void TestVolumeCancel()
     {
-        var settings=new Settings { Locale="ru" };
+        var settings=new Settings { Locale="ru", Current=new Mix { Bass=6 } };
         var window=new Studio(true,settings);
         var view=(Canvas)window.Preview;
         var surface=(Canvas)view.Children[0];
@@ -238,7 +253,7 @@ internal static class Tests
     {
         string file=Path.Combine(Path.GetTempPath(),Guid.NewGuid().ToString("N")+".txt");
         try {
-            File.WriteAllText(file,new Settings().Current.Encode()+"\r\n\r\n3,1,1,0");
+            File.WriteAllText(file,new Mix { Bass=6 }.Encode()+"\r\n\r\n3,1,1,0");
             var prefs=new Settings(file); prefs.Load();
             Assert(prefs.VolumeWarnings,"Older settings keep warnings enabled");
             for(int pass=0;pass<2;pass++) {
@@ -266,6 +281,25 @@ internal static class Tests
     }
     static void TestDrag()
     {
+        var prefs=new Settings { Locale="ru",VolumeWarnings=false };
+        var studio=new Studio(true,prefs);
+        var root=(Canvas)studio.Preview;
+        var sections=EqPanels((Canvas)root.Children[0]);
+        var dial=sections[0].Children.OfType<Fader>().Last();
+        var band=sections[1].Children.OfType<Fader>().ElementAt(4);
+        band.Set(-12); band.Set(0);
+        Assert(prefs.Current.Bands[4]==-12,"Confirm a 12 dB rise with unchanged preamp");
+        ClickPrompt(root,"Отмена");
+        dial.Set(-24);
+        Assert(prefs.Current.Master==0,"Master ignores negative inputs");
+        dial.Set(100);
+        Assert(prefs.Current.Master==0,"Confirm large boost even if warnings are disabled");
+        ClickPrompt(root,"Отмена");
+        Assert(prefs.Current.Master==0,"Cancel large boost");
+        dial.Set(100); ClickPrompt(root,"Применить");
+        Assert(prefs.Current.Master==48,"Master ceiling");
+        dial.Set(0); Assert(prefs.Current.Master==0,"Immediate master reset");
+        studio.Close();
         foreach(var f in new[]{new Fader("Бас",true,true),new Fader("Усиление",true),new Fader("31")}) {
             int writes=0,applied=0;
             f.SetLevel(0,false);
@@ -338,13 +372,30 @@ internal static class Tests
         } finally { dir.Delete(true); }
         Console.WriteLine("Transient and persistent file locks passed");
     }
+    static void TestMediaAndRecovery()
+    {
+        var tab=BrowserTitle.Parse("(3) Artist - Track - YouTube - Google Chrome");
+        Assert(tab?.Title=="Artist - Track" && tab.TitleOnly && !tab.CanToggle && tab.Target==null,"YouTube caption fallback");
+        Assert(BrowserTitle.Parse("Track - YouTube Music — Mozilla Firefox")?.Source=="YouTube Music" && BrowserTitle.Parse("YouTube - Google Chrome")==null,"Only video titles");
+        var spotify=new MediaRemote.Info { Source="Spotify" };
+        var browser=new MediaRemote.Info { Source="Chrome", Playing=true };
+        Assert(MediaRemote.Choose(new[]{spotify,tab},null)==tab,"YouTube before paused Spotify");
+        Assert(MediaRemote.Choose(new[]{spotify,browser},null)==browser,"Live controls before paused Spotify");
+        spotify.Playing=true;
+        Assert(MediaRemote.Choose(new[]{spotify,tab},null)==spotify && MediaRemote.Choose(new[]{spotify,tab},"YouTube")==tab,"Manual source choice");
+        var retry=new OutputMeter.RetryPolicy();
+        Assert(retry.CanOpen("A") && retry.Failure()==2500 && retry.CanOpen("A") && retry.Failure()==8000,"Retry backoff");
+        retry.Failure(); Assert(!retry.CanOpen("A") && retry.CanOpen("B"),"Broken endpoint suspension");
+        retry.Failure(); retry.Stable(); Assert(retry.Failure()==2500,"Retry recovery");
+        Console.WriteLine("Browser, source selection and output retry tests passed");
+    }
     static void TestMigration()
     {
         var folder=Directory.CreateDirectory(Path.Combine(Path.GetTempPath(),Guid.NewGuid().ToString("N")));
         try {
             var legacy=Path.Combine(folder.FullName,"settings.txt");
             var profile=Path.Combine(folder.FullName,"SacredEqualizer.txt");
-            var mix=new Mix(); mix.Tone(1); mix.Bass=5; mix.Bands[0]=12;
+            var mix=new Mix(); mix.Tone(1); mix.Bass=5; mix.Bands[0]=12; mix.LegacyBass=true;
             var original=LinkedProfile.Format(mix,false);
             File.WriteAllText(profile,original);
             File.WriteAllText(Path.Combine(folder.FullName,"config.txt"),"# Sacred Equalizer: managed include\r\nInclude: SacredEqualizer.txt");
@@ -353,6 +404,26 @@ internal static class Tests
             Assert(link.Current.Bass==5 && link.Current.Preamp==-18 && File.ReadAllText(profile)==original,"Preserve live levels");
             link.Apply(mix);
             Assert(LinkedProfile.Open(folder.FullName,legacy).Current.Bass==9,"System profile round trip");
+            var old=Mix.Decode("1,1,0,24,12,4,2,-1,-2,-1,0,1,2,1");
+            var unsafeText=LinkedProfile.Format(old).Replace("Preamp: -12 dB","Preamp: 11 dB");
+            File.WriteAllText(profile,unsafeText);
+            link=LinkedProfile.Open(folder.FullName,legacy);
+            Assert(link.NeedsCorrection && link.Current.Master==0 && File.ReadAllText(profile)==unsafeText,"Old boost requires consent");
+            link.Apply(link.Current);
+            Assert(!link.NeedsCorrection && File.ReadAllText(profile).Contains("Preamp: -13 dB"),"Old gain corrected");
+            var punch=link.Current.Copy(); punch.Bass=6;
+            Assert(punch.SystemPreamp==-13 && punch.GainAtBand(0)==12 && punch.GainAtBand(1)==10 && punch.Gain(5)==7.75,"Boost audible bass without further attenuating the mix");
+            link.Apply(punch);
+            var updated=LinkedProfile.Open(folder.FullName,legacy);
+            Assert(!updated.Current.LegacyBass && !updated.NeedsCorrection && updated.Current.Bass==6,"Adaptive bass profile round trip");
+            old.Master=48;
+            link.Apply(old);
+            link=LinkedProfile.Open(folder.FullName,legacy);
+            Assert(!link.NeedsCorrection && link.Current.Master==48 && link.Current.LocalBoost==47 && File.ReadAllText(profile).Contains("Preamp: -12 dB"),"APO capped with local boost");
+            foreach(bool auto in new[]{true,false}) for(int master=0;master<=48;master++) {
+                old.Auto=auto; old.Master=master;
+                Assert(old.SystemPreamp+old.Peak<=0 && old.LocalBoost+old.SystemMaster==master,"No uncapped boost into APO");
+            }
             File.WriteAllText(profile,"# external");
             try { link.Apply(new Mix()); throw new Exception("External edit lost"); } catch(IOException) { }
             Assert(File.ReadAllText(profile)=="# external","Conflict protection");

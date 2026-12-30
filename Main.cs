@@ -18,8 +18,8 @@ using static SacredEqualizer.Lang;
 
 [assembly: AssemblyTitle("Sacred Equalizer")]
 [assembly: AssemblyProduct("Sacred Equalizer")]
-[assembly: AssemblyVersion("2.1.3.0")]
-[assembly: AssemblyFileVersion("2.1.3.0")]
+[assembly: AssemblyVersion("2.1.4.0")]
+[assembly: AssemblyFileVersion("2.1.4.0")]
 
 namespace SacredEqualizer;
 
@@ -64,9 +64,10 @@ internal sealed class Studio : Window
     readonly Player player=new();
     readonly MediaRemote remote=new();
     MediaRemote.Info media;
+    string preferredSource;
     OutputMeter meter;
     LinkedProfile linked;
-    readonly Mix passthrough=new() { Enabled=false };
+    Mix PlaybackMix()=>linked==null?Mix:new Mix { Enabled=Mix.Enabled,Master=Mix.LocalBoost };
     readonly DispatcherTimer apply=new() { Interval=TimeSpan.FromMilliseconds(165) };
     Task write=Task.CompletedTask;
     bool reading,closed,changed;
@@ -105,6 +106,7 @@ internal sealed class Studio : Window
     readonly Button savePreset;
     bool confirmReplacement;
     readonly TextBlock track,time,gain,caption;
+    readonly TextBlock headroom;
     readonly Button gear,play,power,protect,favorite,display;
     readonly Border shade,progress,seek;
     readonly Border dialPanel,bandPanel;
@@ -198,7 +200,9 @@ internal sealed class Studio : Window
         var face=new Canvas();
         dialPanel=Place(surface,new Border { Child=face,Background=Gradient("#181A1F","#101115",90),CornerRadius=new CornerRadius(14) },18,52,1044,236);
         Place(face,bass,-7,1); Place(face,master,809,1);
-        bass.Adjust+=v=>Edit(m=>m.Bass=v); master.Adjust+=v=>Edit(m=>m.Master=v);
+        headroom=Text(face,"",809,199,11,Muted);
+        headroom.Width=242; headroom.TextAlignment=TextAlignment.Center; headroom.IsHitTestVisible=false;
+        bass.Adjust+=v=>Edit(m=>{ m.LegacyBass=false; m.Bass=v; }); master.Adjust+=v=>Edit(m=>m.Master=v);
         Place(face,analyzer,222,35,600,164);
         analyzer.Source=()=>player.Loaded?player.Levels:meter?.Levels;
         var panel=new Canvas();
@@ -225,7 +229,7 @@ internal sealed class Studio : Window
         artist=Text(surface,"",238,585,12,Muted);
         foreach(var line in new[]{track,artist}) { line.Width=291; line.TextTrimming=TextTrimming.CharacterEllipsis; }
         time=Text(surface,"0:00 / 0:00",540,561,12,Muted); time.Width=145;
-        source=Btn(surface,"К медиапанели",861,555,135,()=>{ if(player.Loaded) { player.Dispose(); files=Array.Empty<string>(); Transport(); UpdateMeter(); } },Clear,Muted,28);
+        source=Btn(surface,"",773,555,220,SwitchSource,Clear,Muted,28);
         var rail=new Grid();
         seek=Place(surface,new Border { Child=rail,Background=Brushes.Transparent,Cursor=Cursors.Hand },540,586,445,20);
         rail.Children.Add(new Border { Height=4,CornerRadius=new CornerRadius(2),Background=Ink("#30333D") });
@@ -357,8 +361,15 @@ internal sealed class Studio : Window
             } catch(Exception ex) { Loaded+=(_,_)=>Error(ex); }
             Loaded+=(_,_)=>{
                 tray??=new Tray(RequestRestore,()=>Dispatcher.BeginInvoke(new Action(Close)));
-                SyncVisibility();
-                if(!startingCheck) { startingCheck=true; CheckUpdates(); }
+                if(linked?.NeedsCorrection==true) {
+                    // Do not show corrected controls as active until the old profile is fixed.
+                    Notice("Слишком высокое усиление","Старый системный профиль может вызвать перегрузку. Поставьте музыку на паузу и убавьте громкость. Применить ограничение усиления? При отмене плеер закроется, а старый профиль останется активным.",()=>{
+                        try { linked.Apply(Mix); RenderMix(); ScheduleSave(); StartServices(); }
+                        catch(Exception ex) { MessageBox.Show(this,ex.Message,"Sacred Equalizer"); Close(); }
+                    },Close,"Ограничить усиление");
+                    return;
+                }
+                StartServices();
             };
             StateChanged+=(_,_)=>SyncVisibility();
             Closing+=async (_,e)=>{
@@ -445,9 +456,14 @@ internal sealed class Studio : Window
             Activate();
         }));
     }
+    void StartServices()
+    {
+        SyncVisibility();
+        if(!startingCheck) { startingCheck=true; CheckUpdates(); }
+    }
     void SyncVisibility()
     {
-        if(closed) return;
+        if(closed || linked?.NeedsCorrection==true) return;
         suspended=WindowState==WindowState.Minimized;
         analyzer.Listen(!suspended);
         if(suspended) {
@@ -518,20 +534,33 @@ internal sealed class Studio : Window
         if(!preview && !closed && !player.Loaded && settings.Live && WindowState!=WindowState.Minimized) meter??=new OutputMeter();
         else { meter?.Dispose(); meter=null; }
     }
+    void SwitchSource()
+    {
+        if(player.Loaded) {
+            player.Dispose(); files=Array.Empty<string>(); media=null; RenderMix(); Transport(); UpdateMeter();
+        } else if(media!=null) {
+            int index=Array.IndexOf(media.Choices,preferredSource)+1;
+            preferredSource=index<media.Choices.Length?media.Choices[index]:null;
+        }
+        nextScan=DateTime.MinValue;
+        ScanMedia();
+    }
     async void ScanMedia()
     {
         if(reading || closed || suspended || player.Loaded) return;
         reading=true;
+        string requested=preferredSource;
         try {
-            var info=await Task.Run(remote.Read);
-            if(closed || suspended || player.Loaded) return;
+            var info=await Task.Run(()=>remote.Read(requested));
+            if(closed || suspended || player.Loaded || requested!=preferredSource) return;
+            if(info?.Source!=requested) preferredSource=null;
             media=info;
             Transport();
-        } finally { reading=false; nextScan=DateTime.UtcNow.AddMilliseconds(850); }
+        } finally { reading=false; nextScan=requested==preferredSource?DateTime.UtcNow.AddMilliseconds(850):DateTime.MinValue; }
     }
     async void Send(int delta,double? seconds=null)
     {
-        if(!await remote.Command(delta,seconds)) { nextScan=DateTime.MinValue; return; }
+        if(!await MediaRemote.Command(media,delta,seconds)) { nextScan=DateTime.MinValue; return; }
         if(!closed) ScanMedia();
     }
     async void ApplySystem()
@@ -602,13 +631,18 @@ internal sealed class Studio : Window
         }
         bass.SetLevel(Mix.Bass,animate); master.SetLevel(Mix.Master,animate);
         for(int i=0;i<bands.Length;i++) bands[i].SetLevel(Mix.Bands[i],animate);
-        analyzer.Set(Mix); player.Apply(linked==null?Mix:passthrough);
+        analyzer.Set(Mix); player.Apply(PlaybackMix());
         MarkPresets();
         SetTip(power,T(Mix.Enabled?"Выключить обработку":"Включить обработку"));
         power.Foreground=Ink(Mix.Enabled?Accent:Muted);
         protect.Content=T("Автокомпенсация: ")+T(Mix.Auto?"вкл.":"выкл.");
         display.Content=T("Визуализатор: ")+T(!analyzer.Live?"график EQ":settings.Dots?"точки":"неон");
-        gain.Text=Mix.Enabled?T("Предусиление: ")+Signed(Mix.Preamp)+" "+T("дБ"):T("Обработка отключена");
+        int preamp=PlaybackLevel(Mix);
+        int compensation=linked==null?Mix.Reserve:Mix.SystemMaster-Mix.SystemPreamp;
+        headroom.Text=!Mix.Enabled?"":linked!=null && Mix.LocalBoost>0 && !player.Loaded
+            ? T("Лимит Windows: ")+Signed(Mix.SystemMaster)+" "+T("дБ")
+            : compensation>0?T("Компенсация: ")+Signed(-compensation)+" "+T("дБ"):"";
+        gain.Text=Mix.Enabled?T("Предусиление: ")+Signed(preamp)+" "+T("дБ"):T("Обработка отключена");
         bool warn=settings.VolumeWarnings && Mix.Risk;
         string mode=linked!=null?"EQ Windows":"EQ плеера";
         caption.Text=T(mode)+" · "+T(warn?"Высокое усиление":linked!=null?"профиль Equalizer APO":"только локальные файлы");
@@ -685,16 +719,22 @@ internal sealed class Studio : Window
             ()=>{ volumeChoice=VolumeChoice.Allowed; action(); },
             ()=>{ volumeChoice=VolumeChoice.Declined; allowVolume.Visibility=Visibility.Visible; });
     }
+    int PlaybackLevel(Mix m)=>!m.Enabled?0:linked==null?m.Preamp:m.SystemPreamp+(player.Loaded?m.LocalBoost:0);
     void Edit(Action<Mix> change,bool animate=false)
     {
         var next=Mix.Copy(); change(next);
-        int jump=(next.Enabled?next.Preamp:0)-(Mix.Enabled?Mix.Preamp:0);
+        int jump=PlaybackLevel(next)-PlaybackLevel(Mix);
+        double maxRise=jump;
+        for(int i=0;i<Mix.Knots.Length;i++)
+            maxRise=Math.Max(maxRise,jump+(next.Enabled?next.Gain(i):0)-(Mix.Enabled?Mix.Gain(i):0));
         bool lowering=next.Enabled && Mix.Enabled && next.Master<Mix.Master && jump<=0;
-        WithVolumePermission(jump>=6 || (IsBoost(next) && !lowering),()=>{
+        void Commit() {
             ClearFeedback(); settings.Current=next; RenderMix(animate);
             if(linked!=null && !preview) { changed=true; apply.Stop(); apply.Start(); }
             ScheduleSave();
-        });
+        }
+        if(maxRise>=12) Notice("Громкость может вырасти",F("На отдельных частотах усиление может вырасти на {0} дБ. Убавьте громкость перед подтверждением.",Math.Ceiling(maxRise)),Commit,acceptLabel:"Применить");
+        else WithVolumePermission(jump>=6 || (IsBoost(next) && !lowering),Commit);
     }
     void ScheduleSave() { save.Stop(); if(!preview) save.Start(); }
     void Save()
@@ -739,7 +779,7 @@ internal sealed class Studio : Window
     {
         var f=settings.Favorite;
         if(f==null) { Notice("Мой звук","Настройте звук и нажмите «Сохранить»."); return; }
-        Edit(m=>{ m.Bass=f.Bass;m.Master=f.Master;m.Auto=f.Auto;m.Enabled=f.Enabled;m.Bands=(int[])f.Bands.Clone(); },true);
+        Edit(m=>{ m.Bass=f.Bass;m.LegacyBass=false;m.Master=f.Master;m.Auto=f.Auto;m.Enabled=f.Enabled;m.Bands=(int[])f.Bands.Clone(); },true);
     }
     void Error(Exception ex) => Notice("Не удалось выполнить действие",ex is IOException io && ProfileFiles.Busy(io)
         ? "Файл занят другой программой. Закройте её и повторите действие.":ex.Message);
@@ -752,31 +792,38 @@ internal sealed class Studio : Window
     {
         var accepted=paths.Where(p=>Formats.Split(';').Contains("*"+Path.GetExtension(p),StringComparer.OrdinalIgnoreCase)).ToArray();
         if(accepted.Length==0) { Notice("Выберите музыку","Выберите музыкальные файлы, например MP3, FLAC или WAV."); return; }
-        WithVolumePermission(IsBoost(Mix),()=>{ files=accepted; LoadTrack(0); });
+        ConfirmPlayback(()=>{ files=accepted; LoadTrack(0); });
+    }
+    void ConfirmPlayback(Action start)
+    {
+        if(Mix.Enabled && Mix.Master>=12)
+            Notice("Громкость может вырасти",F("Общее усиление: +{0} дБ. Убавьте громкость перед запуском трека.",Mix.Master),start,acceptLabel:"Применить");
+        else WithVolumePermission(IsBoost(Mix),start);
     }
     void LoadTrack(int i)
     {
         index=i;
         try {
-            player.Open(files[i],linked==null?Mix:passthrough);
+            player.Open(files[i],PlaybackMix());
             track.Text=(files.Length>1?$"{i+1}/{files.Length}    ":"")+Path.GetFileNameWithoutExtension(files[i]);
             player.Toggle();
         } catch(Exception ex) { player.Dispose(); track.Text=T("Не удалось открыть трек"); Error(ex); }
-        Transport(); UpdateMeter();
+        RenderMix(); Transport(); UpdateMeter();
     }
     void Skip(int delta)
     {
         if(External) { Send(delta); return; }
         if(files.Length==0) { Pick(); return; }
-        WithVolumePermission(IsBoost(Mix),()=>LoadTrack((index+delta+files.Length)%files.Length));
+        ConfirmPlayback(()=>LoadTrack((index+delta+files.Length)%files.Length));
     }
     void Toggle()
     {
         if(External) { if(media.CanToggle) Send(0); return; }
         if(!player.Loaded) { Pick(); return; }
-        WithVolumePermission(!player.Playing && IsBoost(Mix),()=>{
+        void TogglePlayer() {
             try { player.Toggle(); Transport(); } catch(Exception ex) { Error(ex); }
-        });
+        }
+        if(player.Playing) TogglePlayer(); else ConfirmPlayback(TogglePlayer);
     }
     void Scrub(MouseEventArgs e)
     {
@@ -789,20 +836,28 @@ internal sealed class Studio : Window
         bool ext=External;
         if(ext) {
             track.Text=string.IsNullOrWhiteSpace(media.Title)?T("Без названия"):media.Title;
-            artist.Text=media.Artist;
+            artist.Text=media.TitleOnly?T("Вкладка браузера · только название"):media.Artist;
         } else if(player.Loaded) artist.Text=T("Локальный файл");
         else { track.Text=T("Включите музыку"); artist.Text=T("Или выберите файл"); }
         var art=ext?media.Cover:null;
         if(art!=null && (cover.Background as ImageBrush)?.ImageSource!=art) {
             cover.Child=null; cover.Background=new ImageBrush(art) { Stretch=Stretch.UniformToFill };
         } else if(art==null && cover.Child==null) { cover.Background=Ink(Tile); cover.Child=new Mark { Margin=new Thickness(9) }; }
-        source.Visibility=player.Loaded?Visibility.Visible:Visibility.Collapsed;
+        source.Visibility=player.Loaded || ext?Visibility.Visible:Visibility.Collapsed;
+        source.IsEnabled=!ext || media.Choices.Length>1 || preferredSource!=null;
+        if(ext) {
+            string label=media.Source.Length>19?media.Source.Substring(0,18)+"…":media.Source;
+            source.Content=(preferredSource==null?T("Авто")+" · ":"")+label+(source.IsEnabled?"  ↻":"");
+            source.ToolTip=source.IsEnabled?T("Сменить источник")+": "+string.Join(" · ",media.Choices):media.Source;
+        } else { source.Content=T("К медиапанели"); source.ToolTip=null; }
         play.Content=(ext?media.Playing:player.Playing)?"\uE769":"\uE768";
         play.IsEnabled=!ext||media.CanToggle;
         prev.IsEnabled=!ext||media.CanPrevious; next.IsEnabled=!ext||media.CanNext;
+        foreach(var control in new[]{prev,play,next}) control.Opacity=control.IsEnabled?1:.4;
         seek.Cursor=ext && !media.CanSeek?Cursors.Arrow:Cursors.Hand;
         double pos=ext?media.Position:player.Position,len=ext?media.Length:player.Duration;
-        time.Text=Stamp(pos)+" / "+Stamp(len);
+        time.Text=ext && media.TitleOnly?"":Stamp(pos)+" / "+Stamp(len);
+        seek.Visibility=ext && media.TitleOnly?Visibility.Hidden:Visibility.Visible;
         if(!seek.IsMouseCaptured || !ext) progress.Width=len>0?Math.Min(seek.Width,seek.Width*pos/len):0;
     }
 }

@@ -45,34 +45,51 @@ internal sealed class OutputMeter : IDisposable
         }
     }
 
-    bool WaitForCheck()
+    bool WaitForCheck(int delay=1000)
     {
         lock (gate)
         {
-            if (!disposed) Monitor.Wait(gate, 1000);
+            if (!disposed) Monitor.Wait(gate, delay);
             return !disposed;
         }
     }
 
     void Run()
     {
+        var retry=new RetryPolicy();
         while (!disposed)
         {
-            try { Capture(); }
-            catch (Exception) // Audio service or device temporarily unavailable.
+            string id=null;
+            bool failed=false;
+            try
             {
-                latest = null;
-                WaitForCheck();
+                using var devices=new MMDeviceEnumerator();
+                using var device=devices.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+                id=device.ID;
+                // A blocked endpoint is only queried for identity, never reopened.
+                if(retry.CanOpen(id)) failed=Capture(devices,device,id,retry);
             }
-            latest = null;
+            catch (Exception) { failed=id!=null; }
+            latest=null;
+            if(!disposed) WaitForCheck(failed?retry.Failure():1500);
         }
     }
 
-    void Capture()
+    internal sealed class RetryPolicy
     {
-        using var devices = new MMDeviceEnumerator();
-        using var device = devices.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
-        string id = device.ID;
+        string endpoint;
+        int failures;
+        public bool CanOpen(string id)
+        {
+            if(id!=endpoint) { endpoint=id; failures=0; }
+            return failures<3;
+        }
+        public int Failure() => ++failures==1 ? 2500 : 8000;
+        public void Stable() => failures=0;
+    }
+
+    bool Capture(MMDeviceEnumerator devices,MMDevice device,string id,RetryPolicy retry)
+    {
         using var capture = new WasapiLoopbackCapture(device);
         var format = capture.WaveFormat;
         if (format is WaveFormatExtensible ext) format = ext.ToStandardWaveFormat();
@@ -119,12 +136,15 @@ internal sealed class OutputMeter : IDisposable
             latest = Array.Exists(bars, value => value > 0) ? new Frame(bars) : null;
         };
         capture.RecordingStopped += (_, _) => latest = null;
-        if (disposed) return;
+        if (disposed) return false;
         capture.StartRecording();
+        int started=Environment.TickCount;
         while (WaitForCheck() && capture.CaptureState != CaptureState.Stopped)
         {
             using var current = devices.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
-            if (current.ID != id) break;
+            if (current.ID != id) return false;
+            if(unchecked((uint)(Environment.TickCount-started))>=60000) retry.Stable();
         }
+        return !disposed;
     }
 }

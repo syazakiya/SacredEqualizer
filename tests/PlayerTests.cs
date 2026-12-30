@@ -48,9 +48,23 @@ internal static class PlayerTests
     public static void Run()
     {
         var bass = new Mix { Bass = 12, Auto = false };
-        Assert(Math.Abs(GainDb(bass, 32) - 12) < 0.5, "bass shelf boost");
+        Assert(Math.Abs(GainDb(bass,72)-12)<.5 && GainDb(bass,100)>8 && GainDb(bass,32)>4, "bass kick and depth");
+        var custom=Mix.Decode("1,1,0,0,12,4,2,-1,-2,-1,0,1,2,1");
+        var raised=custom.Copy(); raised.Bass=6;
+        double change=GainDb(raised,64)-GainDb(custom,64);
+        Assert(change>5 && Math.Abs(GainDb(raised,1000)-GainDb(custom,1000))<.15,"Kick over custom sub-bass");
+        Console.WriteLine($"Bass +6 on a +12 dB sub-bass curve: {change:F2} dB at 64 Hz");
         Assert(Math.Abs(GainDb(bass, 2000)) < 0.1, "bass shelf leaves treble unchanged");
         Assert(Math.Abs(GainDb(new Mix { Master = -6 }, 1000) + 6) < 0.01, "master gain");
+        var compensated=new Mix { Bass=12 };
+        double start=GainDb(compensated,1000);
+        compensated.Master=6;
+        Assert(Math.Abs(GainDb(compensated,1000)-start-6)<0.01,"master independent of bass");
+        var boosted=new Processor(new Signal(i=>i<1024?.0001f:1f),new Mix { Master=48 });
+        var boostedSamples=new float[2048];
+        boosted.Read(boostedSamples,0,boostedSamples.Length);
+        Assert(Math.Abs(20*Math.Log10(boostedSamples[100]/.0001)-48)<.001,"48 dB for quiet input");
+        Assert(Array.TrueForAll(boostedSamples,s=>Math.Abs(s)<=.980001),"48 dB sample limiter");
         var band = new Mix { Auto = false };
         band.Bands[5] = 6;
         Assert(Math.Abs(GainDb(band, 1000) - 6) < 0.1, "1 kHz EQ boost");

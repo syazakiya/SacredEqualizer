@@ -34,7 +34,14 @@ internal sealed class Processor : ISampleProvider
             for(int c=0;c<channels;c++)
             {
                 var list=new List<BiQuadFilter>();
-                if(m.Enabled && m.Bass>0) list.Add(BiQuadFilter.LowShelf(rate,100,1,m.Bass));
+                if(m.Enabled && m.Bass>0) {
+                    // Broad kick plus a smaller shelf for depth. Avoid stacking
+                    // the full boost on a manually raised sub-bass band.
+                    float shelf=(float)(.32*m.BassBoost(m.Bands[0]));
+                    float kick=(float)m.BassBoost(m.Bands[1]);
+                    if(shelf>0) list.Add(BiQuadFilter.LowShelf(rate,130,1,shelf));
+                    if(kick>shelf) list.Add(BiQuadFilter.PeakingEQ(rate,73,.72f,kick-shelf));
+                }
                 for(int i=0;m.Enabled && i<Mix.Hz.Length;i++)
                     if(m.Bands[i]!=0 && Mix.Hz[i]<rate*.49)
                         list.Add(BiQuadFilter.PeakingEQ(rate,Mix.Hz[i],1.41f,m.Bands[i]));

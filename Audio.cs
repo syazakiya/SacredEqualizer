@@ -18,21 +18,33 @@ internal sealed class Mix
         new[] { 4,  2, 4, 1,-2,-3,-1, 1, 3, 4, 2 }
     };
     public int Bass;
+    internal bool LegacyBass;
     public int Master;
     public int[] Bands = new int[10];
     public bool Enabled = true;
     public bool Auto = true;
 
-    public Mix Copy() => new Mix { Bass = Bass, Bands = (int[])Bands.Clone(), Master = Master, Enabled = Enabled, Auto = Auto };
+    public Mix Copy() => new Mix { Bass = Bass, LegacyBass=LegacyBass, Bands = (int[])Bands.Clone(), Master = Master, Enabled = Enabled, Auto = Auto };
     public void Tone(int index)
     {
         Bass = Tones[index][0];
+        LegacyBass=false;
         Array.Copy(Tones[index], 1, Bands, 0, 10);
     }
     public bool Matches(int index) => Bass == Tones[index][0] && Bands.SequenceEqual(Tones[index].Skip(1));
 
     internal static readonly int[] Knots={20,31,45,63,80,100,125,160,200,250,500,1000,2000,4000,8000,16000};
     static readonly double[] Shelf={1,1,.99,.94,.8,.57,.32,.12,.03,0,0,0,0,0,0,0};
+    // Centre the boost on the kick. Ease off where the manual EQ already
+    // occupies the available headroom, especially a maxed-out 31 Hz band.
+    static readonly double[] Punch={.35,.55,.8,1,1,.85,.56,.25,.08,0,0,0,0,0,0,0};
+    internal double BassBoost(double manual)
+    {
+        // Taper at most 8 dB across the last 8 dB of fader travel. A higher
+        // fader must never reduce the resulting gain, even at maximum bass.
+        double overlap=Math.Min(1,Math.Max(0,(manual-4)/8));
+        return Bass-Math.Min(8,Bass)*overlap;
+    }
     internal double Gain(int i)
     {
         int hz=Knots[i],hi=Array.FindIndex(Hz,x=>x>=hz);
@@ -41,21 +53,29 @@ internal sealed class Mix
             double t=Math.Log((double)hz/Hz[hi-1])/Math.Log((double)Hz[hi]/Hz[hi-1]);
             gain=Bands[hi-1]*(1-t)+Bands[hi]*t;
         }
-        return Math.Round(gain+Bass*Shelf[i],2);
+        return Math.Round(gain+(LegacyBass?Shelf[i]*Bass:Punch[i]*BassBoost(gain)),2);
     }
     public double GainAtBand(int band)=>Gain(Array.IndexOf(Knots,Hz[band]));
     public double Peak=>Enumerable.Range(0,Knots.Length).Max(Gain);
     public int Reserve => Auto && Peak > 0 ? (int)Math.Ceiling(Peak) + 1 : 0;
-    public int Preamp => Master - Reserve;
+    public const int MaxMaster=48;
+    public int Preamp => Math.Min(MaxMaster,Master) - Reserve;
+    // APO has no sample limiter. Even in manual mode, don't export a curve
+    // whose highest point exceeds unity. This is not a true-peak limiter.
+    public int SystemPreamp => Math.Min(Preamp, -(int)Math.Ceiling(Math.Max(0,Peak)));
+    // The system already applies the EQ. Only give the local sample limiter
+    // the part of the requested master boost not applied by the system.
+    public int SystemMaster => SystemPreamp-Math.Min(-Reserve,-(int)Math.Ceiling(Math.Max(0,Peak)));
+    public int LocalBoost => Math.Max(0,Master-SystemMaster);
     public bool Risk => Enabled && Peak + Preamp > 0;
     public string Encode() => string.Join(",", new[] { Enabled ? 1 : 0, Auto ? 1 : 0, Bass, Master }.Concat(Bands));
-    public static Mix Decode(string line)
+    public static Mix Decode(string line,bool preserveLegacyMaster=false)
     {
         int[] p = line.Split(',').Select(int.Parse).ToArray();
         if (p.Length != 14 || p[0] < 0 || p[0] > 1 || p[1] < 0 || p[1] > 1 ||
-            p[2] < 0 || p[2] > 24 || p[3] < -24 || p[3] > 24 || p.Skip(4).Any(x => x < -12 || x > 12))
+            p[2] < 0 || p[2] > 24 || p[3] < -24 || p[3] > MaxMaster || p.Skip(4).Any(x => x < -12 || x > 12))
             throw new InvalidDataException("Неверные уровни в сохранённом профиле.");
-        return new Mix { Enabled = p[0] == 1, Auto = p[1] == 1, Bass = p[2], Master = p[3], Bands = p.Skip(4).ToArray() };
+        return new Mix { Enabled = p[0] == 1, Auto = p[1] == 1, Bass = p[2], Master = preserveLegacyMaster?p[3]:Math.Max(0,p[3]), Bands = p.Skip(4).ToArray() };
     }
 }
 

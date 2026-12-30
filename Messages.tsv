@@ -22,7 +22,18 @@ Sacred Equalizer уже открыт.	Sacred Equalizer is already open.	Sacred E
 точки	dots	puntos	Punkte	points	pontos
 неон	neon	neón	Neon	néon	neon
 Предусиление:	Preamp:	Preamplificación:	Vorverstärkung:	Préampli :	Pré-amplificação:
+Компенсация:	Compensation:	Compensación:	Ausgleich:	Compensation :	Compensação:
+Лимит Windows:	Windows limit:	Límite de Windows:	Windows-Limit:	Limite Windows :	Limite do Windows:
+Общее усиление: +{0} дБ. Убавьте громкость перед запуском трека.	Master gain: +{0} dB. Lower the volume before starting playback.	Ganancia general: +{0} dB. Baja el volumen antes de reproducir.	Gesamtverstärkung: +{0} dB. Vor der Wiedergabe die Lautstärke senken.	Gain global : +{0} dB. Baissez le volume avant la lecture.	Ganho geral: +{0} dB. Abaixe o volume antes de reproduzir.
+Слишком высокое усиление	Excessive gain	Ganancia excesiva	Zu hohe Verstärkung	Gain excessif	Ganho excessivo
+Старый системный профиль может вызвать перегрузку. Поставьте музыку на паузу и убавьте громкость. Применить ограничение усиления? При отмене плеер закроется, а старый профиль останется активным.	The old system profile may clip. Pause playback and lower the volume. Limit gain? Cancel closes the player and leaves the old profile active.	El perfil anterior puede saturar. Pausa la música y baja el volumen. ¿Limitar la ganancia? Cancelar cierra el reproductor y mantiene el perfil anterior.	Das alte Profil kann übersteuern. Wiedergabe pausieren und Lautstärke senken. Verstärkung begrenzen? Abbrechen schließt den Player. Das alte Profil bleibt aktiv.	L’ancien profil peut saturer. Mettez en pause et baissez le volume. Limiter le gain ? Annuler ferme le lecteur et laisse l’ancien profil actif.	O perfil antigo pode distorcer o som. Pause a música e abaixe o volume. Limitar o ganho? Cancelar fecha o player e mantém o perfil antigo ativo.
+Ограничить усиление	Limit gain	Limitar ganancia	Verstärkung begrenzen	Limiter le gain	Limitar ganho
+На отдельных частотах усиление может вырасти на {0} дБ. Убавьте громкость перед подтверждением.	Gain may rise by {0} dB at some frequencies. Lower the volume before confirming.	La ganancia puede subir {0} dB en algunas frecuencias. Baja el volumen antes de confirmar.	Die Verstärkung kann bei einigen Frequenzen um {0} dB steigen. Vor dem Bestätigen die Lautstärke senken.	Le gain peut augmenter de {0} dB à certaines fréquences. Baissez le volume avant de confirmer.	O ganho pode aumentar {0} dB em algumas frequências. Abaixe o volume antes de confirmar.
+Применить	Apply	Aplicar	Anwenden	Appliquer	Aplicar
 Обработка отключена	Processing off	Procesamiento desactivado	Verarbeitung aus	Traitement désactivé	Processamento desligado
+Авто	Auto	Auto	Auto	Auto	Auto
+Сменить источник	Switch source	Cambiar fuente	Quelle wechseln	Changer de source	Trocar fonte
+Вкладка браузера · только название	Browser tab · title only	Pestaña del navegador · solo título	Browser-Tab · nur Titel	Onglet du navigateur · titre seul	Aba do navegador · só título
 EQ Windows	Windows EQ	EQ de Windows	Windows-EQ	EQ Windows	EQ do Windows
 EQ плеера	Player EQ	EQ del reproductor	Player-EQ	EQ du lecteur	EQ do player
 Высокое усиление	High gain	Ganancia alta	Hohe Verstärkung	Gain élevé	Ganho alto
