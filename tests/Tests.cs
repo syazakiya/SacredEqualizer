@@ -23,6 +23,8 @@ internal static class Tests
         {
             CultureInfo.CurrentCulture = new CultureInfo("ru-RU");
             Program.RegisterAudio();
+            TestMigration();
+            Assert(MediaRemote.Priority("Spotify.exe",true)>MediaRemote.Priority("WebView.exe",true),"Media priority");
             PlayerTests.Run();
             if(Environment.GetEnvironmentVariable("SACRED_TEST_OUTPUT")=="1") {
                 PlayerTests.SilentPlayback();
@@ -56,10 +58,25 @@ internal static class Tests
             var window=new Studio(true);
             var view=(Canvas)window.Preview;
             var surface=view.Children.OfType<Canvas>().First();
-            var dials=((Canvas)surface.Children.OfType<Border>().First(b=>b.Child is Canvas).Child).Children.OfType<Fader>().ToArray();
+            var face=(Canvas)surface.Children.OfType<Border>().First(b=>b.Child is Canvas).Child;
+            var dials=face.Children.OfType<Fader>().ToArray();
             Assert(dials[0].Drag(0,50,false)==10 && dials[1].Drag(0,-37.5,false)==-10,"Normal drag");
             Assert(dials[0].Drag(0,36,true)==3 && dials[1].Drag(0,1000,false)==24,"Precision and clamping");
+            var spectrum=face.Children.OfType<Analyzer>().Single();
+            var demo=new float[]{.32f,.64f,.82f,.74f,.46f,.42f,.55f,.7f,.92f,.79f,.6f,.47f,.37f,.42f,.56f,.54f,.69f,.38f,.22f,.34f,.43f,.52f,.77f,.7f,.47f,.26f,.52f,.44f,.37f,.45f,.64f,.69f,.78f,.51f,.45f,.73f,.61f,.36f,.32f,.4f};
+            spectrum.Source=()=>demo;
+            for(int frame=0;frame<5;frame++) spectrum.Tick();
             Capture(view,"preview.png");
+            spectrum.SetDots(true);
+            Capture(view,"bin/Tests/dots.png");
+            spectrum.SetDots(false);
+            var power=surface.Children.OfType<Button>().Single(b=>(string)b.ToolTip=="Выключить обработку");
+            var sections=surface.Children.OfType<Border>().Where(b=>b.Child is Canvas).ToArray();
+            power.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert(sections.Length==2 && sections.All(b=>b.Opacity<.5) && power.Opacity==1,"Bypass dims EQ panels only");
+            Capture(view,"bin/Tests/bypass.png");
+            power.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert(sections.All(b=>b.Opacity==1),"Restore EQ brightness");
             window.ShowDrawer(true);
             Capture(view,"bin/Tests/setup.png");
             var drawer=view.Children.OfType<Canvas>().Last();
@@ -72,6 +89,26 @@ internal static class Tests
             return 0;
         }
         catch(Exception ex) { Console.Error.WriteLine(ex); return 1; }
+    }
+    static void TestMigration()
+    {
+        var folder=Directory.CreateDirectory(Path.Combine(Path.GetTempPath(),Guid.NewGuid().ToString("N")));
+        try {
+            var legacy=Path.Combine(folder.FullName,"settings.txt");
+            var profile=Path.Combine(folder.FullName,"SacredEqualizer.txt");
+            var mix=new Mix(); mix.Tone(1); mix.Bass=5; mix.Bands[0]=12;
+            var original=LinkedProfile.Format(mix,false);
+            File.WriteAllText(profile,original);
+            File.WriteAllText(Path.Combine(folder.FullName,"config.txt"),"# Sacred Equalizer: managed include\r\nInclude: SacredEqualizer.txt");
+            mix.Bass=9; File.WriteAllText(legacy,mix.Encode());
+            var link=LinkedProfile.Open(folder.FullName,legacy);
+            Assert(link.Current.Bass==5 && link.Current.Preamp==-18 && File.ReadAllText(profile)==original,"Preserve live levels");
+            link.Apply(mix);
+            Assert(LinkedProfile.Open(folder.FullName,legacy).Current.Bass==9,"System profile round trip");
+            File.WriteAllText(profile,"# external");
+            try { link.Apply(new Mix()); throw new Exception("External edit lost"); } catch(IOException) { }
+            Assert(File.ReadAllText(profile)=="# external","Conflict protection");
+        } finally { folder.Delete(true); }
     }
     static void Capture(FrameworkElement view,string path)
     {

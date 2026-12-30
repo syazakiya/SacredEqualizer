@@ -139,7 +139,8 @@ internal sealed class Fader : FrameworkElement
         bool hover = IsMouseOver || IsKeyboardFocused;
         if(dial)
         {
-            var center = new Point(121,98);
+            const double radius=51;
+            var center = new Point(121,102);
             Point At(double n,double r)
             {
                 double a = (137+266*n)*Math.PI/180;
@@ -152,22 +153,22 @@ internal sealed class Fader : FrameworkElement
                 var shape = new StreamGeometry();
                 using(var context = shape.Open())
                 {
-                    context.BeginFigure(At(0,77),false,false);
-                    context.ArcTo(At(n,77),new Size(77,77),0,n*266>180,SweepDirection.Clockwise,true,false);
+                    context.BeginFigure(At(0,radius),false,false);
+                    context.ArcTo(At(n,radius),new Size(radius,radius),0,n*266>180,SweepDirection.Clockwise,true,false);
                 }
-                dc.DrawGeometry(null, Art.Stroke(brush,6),shape);
+                dc.DrawGeometry(null, Art.Stroke(brush,4),shape);
             }
             double fraction = ((IsMouseCaptured?position:Level)-min)/(max-min);
             Arc(1,Art.Ink("#292C32")); Arc(fraction,accent);
-            var p = At(fraction,77);
-            dc.DrawEllipse(Art.Ink("#30FFFFFF"),null,p,12,12);
-            dc.DrawEllipse(Brushes.White,null,p,hover?7:5.5,hover?7:5.5);
-            dc.DrawEllipse(Art.Gradient(hover?"#3C404B":"#292C33","#0B0C10",90), new Pen(Art.Ink(hover?"#8189A0":"#43464F"),1),center,66,66);
-            Art.Label(dc,Art.Signed(value),40,"#FFFFFF",120,86,true);
-            Art.Label(dc,"дБ",15,"#BDC2D7",121,121);
-            Art.Label(dc,Art.Signed(min),12,"#ABB0C8",63,170);
-            Art.Label(dc,"+24",12,"#ABB0C8",179,170);
-            Art.Label(dc,caption,17,"#F5F6FF",121,202,true);
+            var p = At(fraction,radius);
+            dc.DrawEllipse(Art.Ink("#30FFFFFF"),null,p,8,8);
+            dc.DrawEllipse(Brushes.White,null,p,hover?5:4,hover?5:4);
+            dc.DrawEllipse(Art.Gradient(hover?"#3C404B":"#292C33","#0B0C10",90), new Pen(Art.Ink(hover?"#8189A0":"#43464F"),1),center,43,43);
+            Art.Label(dc,Art.Signed(value),28,"#FFFFFF",121,94,true);
+            Art.Label(dc,"дБ",12,"#BDC2D7",121,120);
+            Art.Label(dc,Art.Signed(min),11,"#ABB0C8",82,153);
+            Art.Label(dc,"+24",11,"#ABB0C8",160,153);
+            Art.Label(dc,caption,15,"#F5F6FF",121,179,true);
         }
         else
         {

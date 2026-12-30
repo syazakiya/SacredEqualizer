@@ -5,6 +5,8 @@ set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
 if not exist "%VSWHERE%" goto missing
 for /f "usebackq tokens=*" %%i in (`"%VSWHERE%" -latest -products * -requires Microsoft.Component.MSBuild -property installationPath`) do set "BUILD=%%i\MSBuild\Current\Bin\MSBuild.exe"
 if not exist "%BUILD%" goto missing
+for /f "delims=" %%i in ('dir /b /ad /o-n "%ProgramFiles(x86)%\Windows Kits\10\UnionMetadata\10.*"') do if not defined SdkVersion set "SdkVersion=%%i"
+if not defined SdkVersion echo Windows 10/11 SDK required
 if not exist bin mkdir bin
 if not exist bin\naudio.zip (
   curl.exe --proto "=https" -fL https://api.nuget.org/v3-flatcontainer/naudio/1.10.0/naudio.1.10.0.nupkg -o bin\naudio.zip || exit /b 1

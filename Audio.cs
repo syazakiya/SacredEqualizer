@@ -31,10 +31,20 @@ internal sealed class Mix
     }
     public bool Matches(int index) => Bass == Tones[index][0] && Bands.SequenceEqual(Tones[index].Skip(1));
 
-    // Nominal shelf contribution at each band; the limiter handles overlapping peaks.
-    static readonly double[] Shelf = { 1,.9,.3,.04,0,0,0,0,0,0 };
-    public double GainAtBand(int band) => Bands[band]+Bass*Shelf[band];
-    public double Peak => Enumerable.Range(0, Hz.Length).Max(GainAtBand);
+    internal static readonly int[] Knots={20,31,45,63,80,100,125,160,200,250,500,1000,2000,4000,8000,16000};
+    static readonly double[] Shelf={1,1,.99,.94,.8,.57,.32,.12,.03,0,0,0,0,0,0,0};
+    internal double Gain(int i)
+    {
+        int hz=Knots[i],hi=Array.FindIndex(Hz,x=>x>=hz);
+        double gain=Bands[hi];
+        if(hi>0 && Hz[hi]!=hz) {
+            double t=Math.Log((double)hz/Hz[hi-1])/Math.Log((double)Hz[hi]/Hz[hi-1]);
+            gain=Bands[hi-1]*(1-t)+Bands[hi]*t;
+        }
+        return Math.Round(gain+Bass*Shelf[i],2);
+    }
+    public double GainAtBand(int band)=>Gain(Array.IndexOf(Knots,Hz[band]));
+    public double Peak=>Enumerable.Range(0,Knots.Length).Max(Gain);
     public int Reserve => Auto && Peak > 0 ? (int)Math.Ceiling(Peak) + 1 : 0;
     public int Preamp => Master - Reserve;
     public bool Risk => Enabled && Peak + Preamp > 0;
@@ -56,6 +66,7 @@ internal sealed class Settings
     public Mix Favorite;
     public int Theme,Speed=1;
     public bool Live=true;
+    public bool Dots;
     public Settings() { Current.Tone(1); }
     public void Load()
     {
@@ -65,14 +76,15 @@ internal sealed class Settings
         if (rows.Length > 1 && rows[1].Length>0) Favorite = Mix.Decode(rows[1]);
         if(rows.Length>2) {
             var options=rows[2].Split(',');
-            if(options.Length==3) {
+            if(options.Length>=3) {
                 if(int.TryParse(options[0],out int color) && color>=0 && color<Art.Themes.Length) Theme=color;
                 if(int.TryParse(options[1],out int speed) && speed>=0 && speed<=2) Speed=speed;
                 Live=options[2]!="0";
+                Dots=options.Length>3 && options[3]=="1";
             }
         }
     }
-    public string Snapshot() => $"{Current.Encode()}\r\n{Favorite?.Encode()}\r\n{Theme},{Speed},{(Live?1:0)}";
+    public string Snapshot() => $"{Current.Encode()}\r\n{Favorite?.Encode()}\r\n{Theme},{Speed},{(Live?1:0)},{(Dots?1:0)}";
     public void Save(string data)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path));
