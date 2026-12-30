@@ -1,0 +1,70 @@
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+
+// Exercise the built DLL as a host. No audio endpoint or APO profile is opened.
+struct Plugin {
+    int magic;
+    intptr_t (*dispatch)(Plugin*,int,int,intptr_t,void*,float);
+    void* legacy;
+    void (*set)(Plugin*,int,float);
+    float (*get)(Plugin*,int);
+    int programs,params,inputs,outputs,flags;
+    intptr_t reserved[2];
+    int delay,quality[2];
+    float ratio;
+    void *object,*host;
+    int uid,version;
+    void (*render)(Plugin*,float**,float**,int);
+};
+extern "C" __declspec(dllimport) Plugin* VSTPluginMain(void*);
+
+int main() {
+    const int rates[]={44100,48000,96000,192000};
+    const int gains[]={0,1,3,6,12,24,48};
+    for(int rate:rates) for(int db:gains) {
+        Plugin* p=VSTPluginMain(nullptr);
+        assert(p && p->magic==0x56737450 && p->inputs==2 && p->outputs==2 && (p->flags&16) && p->params==1);
+        p->host=p;
+        p->dispatch(p,0,0,0,nullptr,0);
+        p->dispatch(p,10,0,0,nullptr,static_cast<float>(rate));
+        p->dispatch(p,11,0,256,nullptr,0);
+        char name[8]={};
+        p->dispatch(p,8,0,0,name,0);
+        assert(!strcmp(name,"Drive") && p->get(p,0)==0);
+        p->set(p,0,db/48.f);
+        p->dispatch(p,12,0,1,nullptr,0);
+        p->dispatch(p,71,0,0,nullptr,0);
+        float left[256]={},right[256]={},a[256],b[256];
+        float* in[]={left,right}; float* out[]={a,b};
+        for(int i=0;i<4000;i++) p->render(p,in,out,256);
+        assert(a[255]==0 && b[255]==0);
+        for(int i=0;i<256;i++) { left[i]=.001f; right[i]=-.00025f; }
+        for(int i=0;i<5*rate;i+=256) {
+            p->render(p,in,out,256);
+            if(i==0) assert(a[0]<.001001f);
+            assert(std::abs(a[255]+4*b[255])<1e-6);
+        }
+        double measured=20*std::log10(a[255]/.001);
+        assert(std::abs(measured-db)<.001);
+        left[0]=1; right[0]=-.25f;
+        left[1]=std::numeric_limits<float>::infinity(); right[2]=std::numeric_limits<float>::quiet_NaN();
+        left[3]=std::numeric_limits<float>::max();
+        p->render(p,in,in,256);
+        assert(std::abs(left[0]+4*right[0])<1e-6 && left[1]==0 && right[2]==0);
+        for(int i=0;i<256;i++) assert(std::abs(left[i])<=.790001f && std::abs(right[i])<=.790001f);
+        if(rate==48000) std::printf("%d dB: quiet signal %+.3f dB, transient %.5f\n",db,measured,left[0]);
+        std::memset(left,0,sizeof(left)); std::memset(right,0,sizeof(right));
+        for(int i=0;i<rate;i+=256) p->render(p,in,out,256);
+        left[0]=.001f;
+        p->render(p,in,out,256);
+        assert(a[0]<=.001001f && b[0]==0);
+        p->dispatch(p,72,0,0,nullptr,0);
+        p->dispatch(p,12,0,0,nullptr,0);
+        p->dispatch(p,1,0,0,nullptr,0);
+    }
+    std::puts("Native host, gain ramp, stereo peak ceiling and finite output tests passed");
+}

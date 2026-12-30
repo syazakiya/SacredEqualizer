@@ -18,8 +18,8 @@ using static SacredEqualizer.Lang;
 
 [assembly: AssemblyTitle("Sacred Equalizer")]
 [assembly: AssemblyProduct("Sacred Equalizer")]
-[assembly: AssemblyVersion("2.1.5.0")]
-[assembly: AssemblyFileVersion("2.1.5.0")]
+[assembly: AssemblyVersion("2.1.6.0")]
+[assembly: AssemblyFileVersion("2.1.6.0")]
 
 namespace SacredEqualizer;
 
@@ -38,6 +38,10 @@ internal static class Program
     [STAThread]
     static void Main(string[] args)
     {
+        if(args.Length==1 && args[0]==MasterModule.InstallArgument) {
+            Environment.ExitCode=MasterModule.Install();
+            return;
+        }
         RegisterAudio();
         if(args.Length==2 && args[0]=="--after-update" && int.TryParse(args[1],out int oldId)) {
             try { using var old=System.Diagnostics.Process.GetProcessById(oldId); old.WaitForExit(8000); }
@@ -107,6 +111,8 @@ internal sealed class Studio : Window
     bool confirmReplacement;
     readonly TextBlock track,time,gain,caption;
     readonly TextBlock headroom;
+    readonly Button masterMode;
+    bool connectingMaster;
     readonly Button gear,play,power,protect,favorite,display;
     readonly Border shade,progress,seek;
     readonly Border dialPanel,bandPanel;
@@ -167,10 +173,11 @@ internal sealed class Studio : Window
     {
         b.Foreground=Ink(on?Base:Light); b.Background=Ink(on?Accent:Tile);
     }
-    public Studio(bool preview=false,Settings store=null)
+    public Studio(bool preview=false,Settings store=null,LinkedProfile previewProfile=null)
     {
         settings=store??new Settings();
         this.preview=preview;
+        if(preview && previewProfile!=null) { linked=previewProfile; settings.Current=linked.InitialMix(); }
         Title="Sacred Equalizer "+Updates.Current; FontFamily=InterfaceFont; Background=page.Background;
         System.Windows.Documents.TextElement.SetFontFamily(page,InterfaceFont);
         WindowStyle=WindowStyle.None; ResizeMode=ResizeMode.CanMinimize;
@@ -202,7 +209,13 @@ internal sealed class Studio : Window
         Place(face,bass,-7,1); Place(face,master,809,1);
         headroom=Text(face,"",809,199,11,Muted);
         headroom.Width=242; headroom.TextAlignment=TextAlignment.Center; headroom.IsHitTestVisible=false;
-        bass.Adjust+=v=>Edit(m=>{ m.LegacyBass=false; m.Bass=v; }); master.Adjust+=v=>Edit(m=>m.Master=v);
+        masterMode=Btn(face,"",827,195,206,ToggleMaster,Clear,Muted,29);
+        masterMode.FontSize=12;
+        bass.Adjust+=v=>Edit(m=>{ m.LegacyBass=false; m.Bass=v; });
+        master.Adjust+=v=>{
+            if(linked!=null && !Mix.SystemDrive && !player.Loaded && v>0 && v>Mix.SystemMaster) ToggleMaster();
+            else Edit(m=>m.Master=v);
+        };
         Place(face,analyzer,222,35,600,164);
         analyzer.Source=()=>player.Loaded?player.Levels:meter?.Levels;
         var panel=new Canvas();
@@ -333,6 +346,7 @@ internal sealed class Studio : Window
         allowVolume.Visibility=Visibility.Collapsed;
         Btn(drawer,"О приложении  ›",24,581,322,()=>ShowDrawer(true,showAbout:true),Clear,Muted);
         PreviewKeyDown+=(_,e)=>{
+            if(connectingMaster) { e.Handled=true; return; }
             if(prompt!=null) {
                 if(e.Key==Key.Escape) { cancelPrompt(); e.Handled=true; }
                 else if(e.Key==Key.O && Keyboard.Modifiers==ModifierKeys.Control) e.Handled=true;
@@ -343,7 +357,7 @@ internal sealed class Studio : Window
             else if(!open && e.Key==Key.O && Keyboard.Modifiers==ModifierKeys.Control) { Pick(); e.Handled=true; }
         };
         AllowDrop=true;
-        Drop+=(_,e)=>{ if(!open && prompt==null && e.Data.GetData(DataFormats.FileDrop) is string[] paths) Queue(paths); };
+        Drop+=(_,e)=>{ if(!connectingMaster && !open && prompt==null && e.Data.GetData(DataFormats.FileDrop) is string[] paths) Queue(paths); };
         player.Ended+=error=>Dispatcher.BeginInvoke(new Action(()=>{
             if(closed || player.Playing || !player.Loaded) return;
             if(error!=null) Error(error);
@@ -357,7 +371,11 @@ internal sealed class Studio : Window
             try { settings.Load(); } catch(Exception ex) { Loaded+=(_,_)=>Error(ex); }
             try {
                 linked=LinkedProfile.Detect();
-                if(linked!=null) settings.Current=linked.Current;
+                if(linked!=null) {
+                    settings.Current=linked.InitialMix();
+                    if(linked.Current.SystemDrive && !MasterModule.Available())
+                        Loaded+=(_,_)=>Error(new IOException(T("Модуль Sacred Master недоступен. Сбросьте усиление на 0 дБ и подключите модуль заново.")));
+                }
             } catch(Exception ex) { Loaded+=(_,_)=>Error(ex); }
             Loaded+=(_,_)=>{
                 tray??=new Tray(RequestRestore,()=>Dispatcher.BeginInvoke(new Action(Close)));
@@ -590,7 +608,7 @@ internal sealed class Studio : Window
             write=Task.CompletedTask;
             if(changed) return; // Never roll back a newer power-off request.
             apply.Stop(); changed=false;
-            settings.Current=linked.Current; RenderMix(); ScheduleSave(); Error(ex);
+            settings.Current=linked.InitialMix(); RenderMix(); ScheduleSave(); Error(ex);
         } finally {
             writing=false;
             if(changed && !closed && !Mix.Enabled) ApplySystem();
@@ -648,7 +666,8 @@ internal sealed class Studio : Window
             }
             displayedPower=Mix.Enabled;
         }
-        bass.SetLevel(Mix.Bass,animate); master.SetLevel(Mix.Master,animate);
+        bass.SetLevel(Mix.Bass,animate);
+        master.SetLevel(linked!=null && !player.Loaded?Mix.SystemMaster:Mix.Master,animate);
         for(int i=0;i<bands.Length;i++) bands[i].SetLevel(Mix.Bands[i],animate);
         analyzer.Set(Mix); player.Apply(PlaybackMix());
         MarkPresets();
@@ -657,12 +676,13 @@ internal sealed class Studio : Window
         protect.Content=T("Автокомпенсация: ")+T(Mix.Auto?"вкл.":"выкл.");
         display.Content=T("Визуализатор: ")+T(!analyzer.Live?"график EQ":settings.Dots?"точки":"неон");
         int preamp=PlaybackLevel(Mix);
-        int compensation=linked==null?Mix.Reserve:Mix.SystemMaster-Mix.SystemPreamp;
-        headroom.Text=!Mix.Enabled?"":linked!=null && Mix.LocalBoost>0 && !player.Loaded
-            ? T("Лимит Windows: ")+Signed(Mix.SystemMaster)+" "+T("дБ")
-            : compensation>0?T("Компенсация: ")+Signed(-compensation)+" "+T("дБ"):"";
+        masterMode.Visibility=linked!=null?Visibility.Visible:Visibility.Collapsed;
+        masterMode.Content=T(Mix.SystemDrive?"Усилитель Windows: вкл.":"Усилить весь звук  ›");
+        masterMode.Foreground=Ink(Mix.SystemDrive?Accent:Light);
+        SetTip(masterMode,T(Mix.SystemDrive?"Отключить усилитель":"Подключить усилитель"));
+        headroom.Text=Mix.Enabled && linked==null && Mix.Reserve>0?T("Компенсация: ")+Signed(-Mix.Reserve)+" "+T("дБ"):"";
         gain.Text=Mix.Enabled?T("Предусиление: ")+Signed(preamp)+" "+T("дБ"):T("Обработка отключена");
-        bool warn=settings.VolumeWarnings && Mix.Risk;
+        bool warn=settings.VolumeWarnings && Mix.Enabled && Mix.Peak+preamp>0;
         string mode=linked!=null?"EQ Windows":"EQ плеера";
         caption.Text=T(mode)+" · "+T(warn?"Высокое усиление":linked!=null?"профиль Equalizer APO":"только локальные файлы");
         caption.Foreground=Ink(warn?"#FFB077":Muted);
@@ -671,7 +691,7 @@ internal sealed class Studio : Window
     }
     void MarkPresets()
     {
-        bool saved=settings.Favorite!=null && Mix.Encode()==settings.Favorite.Encode();
+        bool saved=settings.Favorite!=null && Mix.SystemDrive==settings.Favorite.SystemDrive && Mix.Encode()==settings.Favorite.Encode();
         void MarkRow(Button row,TextBlock check,bool selected) {
             row.Background=Ink(selected?"#25"+Accent.Substring(1):Tile);
             row.Foreground=Ink(selected?Accent:Light);
@@ -742,7 +762,42 @@ internal sealed class Studio : Window
             ()=>{ volumeChoice=VolumeChoice.Allowed; action(); },
             ()=>{ volumeChoice=VolumeChoice.Declined; allowVolume.Visibility=Visibility.Visible; });
     }
-    int PlaybackLevel(Mix m)=>!m.Enabled?0:linked==null?m.Preamp:m.SystemPreamp+(player.Loaded?m.LocalBoost:0);
+    void ToggleMaster()
+    {
+        if(closed || connectingMaster || linked==null) return;
+        if(Mix.SystemDrive) { Edit(m=>m.SetSystemDrive(false)); return; }
+        Notice("Подключить усилитель",
+            "Поставьте звук на паузу и убавьте громкость. Windows запросит установку модуля Equalizer APO. Старт с 0 дБ. Усиление всех приложений сохранится после выхода.",
+            ConnectMaster,acceptLabel:"Подключить");
+    }
+    async void ConnectMaster()
+    {
+        if(preview) return;
+        connectingMaster=true; surface.IsEnabled=false;
+        try {
+            // An earlier disconnect must reach disk before a missing DLL is
+            // restored: otherwise the old profile could reactivate its gain.
+            if(writing) await write;
+            if(closed || prompt!=null) return;
+            if(changed) {
+                apply.Stop(); changed=false;
+                await (write=WriteProfile(Mix));
+            }
+            if(closed || linked.Current.SystemDrive) return;
+            bool ready=await MasterModule.EnsureInstalled();
+            if(closed) return;
+            if(!ready) throw new IOException(T("Не удалось установить Sacred Master. Проверьте папку Equalizer APO и разрешения Windows."));
+            Edit(m=>m.SetSystemDrive(true));
+        } catch(System.ComponentModel.Win32Exception ex) when(ex.NativeErrorCode==1223) { /* User cancelled UAC. */ }
+        catch(Exception ex) {
+            if(!closed) {
+                write=Task.CompletedTask;
+                settings.Current=linked.InitialMix(); RenderMix(); ScheduleSave(); Error(ex);
+            }
+        }
+        finally { connectingMaster=false; if(!closed) surface.IsEnabled=!open && prompt==null; }
+    }
+    int PlaybackLevel(Mix m)=>!m.Enabled?0:linked==null?m.Preamp:m.SystemLevel+(player.Loaded?m.LocalBoost:0);
     void Edit(Action<Mix> change,bool animate=false)
     {
         var next=Mix.Copy(); change(next);
@@ -777,7 +832,7 @@ internal sealed class Studio : Window
     {
         feedback.Stop();
         var original=settings.Favorite;
-        if(original!=null && original.Encode()!=Mix.Encode() && !confirmReplacement) {
+        if(original!=null && (original.SystemDrive!=Mix.SystemDrive || original.Encode()!=Mix.Encode()) && !confirmReplacement) {
             confirmReplacement=true;
             savePreset.Content=T("Заменить?");
             savePreset.Foreground=Ink("#FFB077");
@@ -806,7 +861,7 @@ internal sealed class Studio : Window
     {
         var f=settings.Favorite;
         if(f==null) { Notice("Мой звук","Настройте звук и нажмите «Сохранить»."); return; }
-        Edit(m=>{ m.Bass=f.Bass;m.LegacyBass=false;m.Master=f.Master;m.Auto=f.Auto;m.Enabled=f.Enabled;m.Bands=(int[])f.Bands.Clone(); },true);
+        Edit(m=>m.RestoreFavorite(f),true);
     }
     void Error(Exception ex) => Notice("Не удалось выполнить действие",ex is IOException io && ProfileFiles.Busy(io)
         ? "Файл занят другой программой. Закройте её и повторите действие.":ex.Message);

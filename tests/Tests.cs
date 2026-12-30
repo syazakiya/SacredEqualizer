@@ -72,6 +72,7 @@ internal static class Tests
             }
             Console.WriteLine("EQ tests passed");
             var app = new Application();
+            TestSystemDrive();
             foreach(var weight in new[]{FontWeights.Normal,FontWeights.SemiBold}) {
                 var typeface=new Typeface(Art.InterfaceFont,FontStyles.Normal,weight,FontStretches.Normal);
                 Assert(typeface.TryGetGlyphTypeface(out var font) && font.FontUri.Scheme=="pack" &&
@@ -411,6 +412,70 @@ internal static class Tests
         retry.Failure(); Assert(!retry.CanOpen("A") && retry.CanOpen("B"),"Broken endpoint suspension");
         retry.Failure(); retry.Stable(); Assert(retry.Failure()==2500,"Retry recovery");
         Console.WriteLine("Browser, source selection and output retry tests passed");
+    }
+    static void TestSystemDrive()
+    {
+        var dir=Directory.CreateDirectory(Path.Combine(Path.GetTempPath(),Guid.NewGuid().ToString("N")));
+        try {
+            var profile=Path.Combine(dir.FullName,"SacredEqualizer.txt");
+            var settings=Path.Combine(dir.FullName,"player.txt");
+            var dll=Path.Combine(dir.FullName,MasterModule.Name);
+            var config=Path.Combine(dir.FullName,"config.txt");
+            const string include="# Sacred Equalizer: managed include\r\nInclude: SacredEqualizer.txt";
+            File.WriteAllText(config,include);
+            var previous=Mix.Decode("1,1,0,48,12,4,2,-1,-2,-1,0,1,2,1");
+            File.WriteAllText(profile,LinkedProfile.Format(previous));
+            using(var resource=typeof(MasterModule).Assembly.GetManifestResourceStream(MasterModule.Name))
+            using(var file=File.Create(dll)) resource.CopyTo(file);
+            Assert(MasterModule.Matches(dll),"Bundled module matches");
+            LinkedProfile Open()=>LinkedProfile.Open(dir.FullName,null,()=>MasterModule.Matches(dll));
+            var link=Open();
+            var m=link.Current.Copy();
+            Assert(!m.SystemDrive && m.SystemMaster==1 && !File.ReadAllText(profile).Contains("VSTPlugin:"),"Old +48 never arms system drive");
+            Assert(link.InitialMix().LocalBoost==0 && link.InitialMix().Master==1,"No hidden +47 on local playback after update");
+            foreach(string locale in Lang.Codes) {
+                var ui=new Studio(true,new Settings(settings){Locale=locale,VolumeWarnings=false},link);
+                var view=(Canvas)ui.Preview;
+                var face=EqPanels((Canvas)view.Children[0]).First();
+                var connect=face.Children.OfType<Button>().Single(b=>(string)b.Content==Lang.T("Усилить весь звук  ›"));
+                Assert(connect.Visibility==Visibility.Visible,"Show system master option for a linked profile");
+                connect.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Capture(view,"bin/Tests/master-"+locale+".png");
+                ClickPrompt(view,Lang.T("Отмена"));
+                ui.Close();
+            }
+            Assert(File.ReadAllText(profile)==LinkedProfile.Format(previous),"Preview and cancellation do not touch APO");
+            m.SetSystemDrive(true);
+            link.Apply(m);
+            Assert(m.Master==0 && !File.ReadAllText(profile).Contains("VSTPlugin:") && Open().Current.SystemDrive,"Connect at unity");
+            var baseline=m.SystemPreamp;
+            foreach(int level in Enumerable.Range(1,Mix.MaxMaster)) {
+                m=m.Copy(); m.Master=level;
+                string text=LinkedProfile.Format(m);
+                var vst=text.Split('\n').Single(x=>x.StartsWith("VSTPlugin: Library SacredMaster1.dll Drive "));
+                double drive=double.Parse(vst.Split(' ').Last(),CultureInfo.InvariantCulture);
+                Assert(text.IndexOf("GraphicEQ:")<text.IndexOf("VSTPlugin:") && Math.Abs(drive*48-level)<.00001,"System gain routing");
+                Assert(m.SystemLevel==baseline+level && m.SystemPreamp==baseline && m.LocalBoost==0,"No unprotected or double gain");
+            }
+            link.Apply(m);
+            link=Open();
+            Assert(link.Current.SystemDrive && link.Current.Master==48 && !link.NeedsCorrection,"Drive profile round trip");
+            var prefs=new Settings(settings) { Favorite=m.Copy() };
+            prefs.Save(prefs.Snapshot()); prefs=new Settings(settings); prefs.Load();
+            var recalled=m.Copy(); recalled.RestoreFavorite(previous);
+            Assert(recalled.SystemDrive && recalled.Master==0,"Legacy preset never raises system gain");
+            recalled.RestoreFavorite(prefs.Favorite);
+            Assert(recalled.Master==48 && recalled.SystemDrive,"Remember system preset type");
+            var off=m.Copy(); off.Enabled=false;
+            link.Apply(off);
+            Assert(File.ReadAllLines(profile).All(x=>x.StartsWith("#")) && Open().Current.SystemDrive,"Bypass also unloads effect");
+            File.WriteAllText(dll,"other");
+            try { link.Apply(m); throw new Exception("Mismatched module accepted"); } catch(IOException) { }
+            Assert(File.ReadAllText(profile)==LinkedProfile.Format(off),"Keep bypass if module is missing or changed");
+            m.SetSystemDrive(false); link.Apply(m);
+            Assert(!Open().Current.SystemDrive && !File.ReadAllText(profile).Contains("VSTPlugin:") && File.ReadAllText(config)==include,"Disconnect without changing config.txt");
+            Console.WriteLine("System master: 48 steps, zero start, preset migration, no double gain, bypass and missing module passed");
+        } finally { dir.Delete(true); }
     }
     static void TestSystemBypass()
     {

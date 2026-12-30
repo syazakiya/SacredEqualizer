@@ -13,16 +13,25 @@ internal sealed class LinkedProfile
 {
     const string Header="# Sacred Equalizer: managed profile\r\n# Sacred Equalizer\r\n";
     const string State="# Controls: ";
+    const string DriveMarker="# Sacred Master 1";
+    readonly Func<bool> moduleAvailable;
     readonly string path,config;
     string last;
     public Mix Current {get; private set;}
+    // Older versions could store +48 dB even when only +1 dB was audible.
+    // Don't silently apply the hidden remainder when a local track is opened.
+    public Mix InitialMix() {
+        var initial=Current.Copy();
+        if(!initial.SystemDrive) initial.Master=initial.Enabled?initial.SystemMaster:0;
+        return initial;
+    }
     public bool NeedsCorrection {get; private set;}
     public static LinkedProfile Detect()
     {
         string folder=Registry.GetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\EqualizerAPO","ConfigPath",null) as string;
         if(string.IsNullOrEmpty(folder)) return null;
         string legacy=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"SacredEqualizer","settings.txt");
-        return Open(folder,legacy);
+        return Open(folder,legacy,MasterModule.Available);
     }
     static bool Linked(string config)
     {
@@ -32,14 +41,15 @@ internal sealed class LinkedProfile
         return i>0 && lines[i-1].StartsWith("# Sacred Equalizer: managed include",StringComparison.Ordinal) &&
             lines.Count(l=>l.Trim().Equals(lines[i],StringComparison.OrdinalIgnoreCase))==1;
     }
-    public static LinkedProfile Open(string folder,string legacy)
+    public static LinkedProfile Open(string folder,string legacy,Func<bool> moduleAvailable=null)
     {
         string config=Path.Combine(folder,"config.txt");
         if(!Linked(config)) return null;
-        return new LinkedProfile(config,legacy);
+        return new LinkedProfile(config,legacy,moduleAvailable);
     }
-    LinkedProfile(string config,string legacy)
+    LinkedProfile(string config,string legacy,Func<bool> moduleAvailable)
     {
+        this.moduleAvailable=moduleAvailable??(()=>false);
         this.config=config;
         path=Path.Combine(Path.GetDirectoryName(config),"SacredEqualizer.txt");
         last=ProfileFiles.Retry(path,()=>File.ReadAllText(path));
@@ -47,11 +57,12 @@ internal sealed class LinkedProfile
         string saved=state==null ? File.ReadLines(legacy).FirstOrDefault() : state.Substring(State.Length).Trim();
         if(saved==null) throw new InvalidDataException("Нет сохранённых настроек системного профиля.");
         var mix=Mix.Decode(saved,preserveLegacyMaster:true);
+        mix.SystemDrive=last.StartsWith(Header+DriveMarker+"\r\n",StringComparison.Ordinal);
         bool Matches(Mix m) {
             m.LegacyBass=false;
             if(last==Format(m,state!=null)) return true;
             m.LegacyBass=m.Bass>0;
-            return last==Format(m,state!=null) || last==Render(m,state!=null,m.Master-m.Reserve);
+            return last==Format(m,state!=null) || (!m.SystemDrive && last==Render(m,state!=null,m.Master-m.Reserve));
         }
         if(!Matches(mix)) {
             if(state!=null) throw new InvalidDataException("Системный профиль изменён другой программой. Автоматическая запись отключена.");
@@ -71,6 +82,7 @@ internal sealed class LinkedProfile
     static string Render(Mix m,bool includeState,int preamp)
     {
         var text=new StringBuilder(Header);
+        if(m.SystemDrive) text.AppendLine(DriveMarker);
         if(!m.Enabled) text.AppendLine("# Bypass");
         else {
             text.AppendLine("Device: all").AppendLine("Stage: post-mix").AppendLine("Channel: all");
@@ -78,6 +90,10 @@ internal sealed class LinkedProfile
             if(m.Bass!=0 || m.Bands.Any(v=>v!=0)) {
                 var points=Mix.Knots.Select((hz,i)=>hz+" "+m.Gain(i).ToString("0.##",CultureInfo.InvariantCulture));
                 text.AppendLine("GraphicEQ: "+string.Join("; ",points));
+            }
+            if(m.SystemDrive && m.Master>0) {
+                string drive=(Math.Min(Mix.MaxMaster,m.Master)/(double)Mix.MaxMaster).ToString("0.########",CultureInfo.InvariantCulture);
+                text.AppendLine("VSTPlugin: Library "+MasterModule.Name+" Drive "+drive);
             }
         }
         if(includeState) text.AppendLine(State+m.Encode());
@@ -102,6 +118,8 @@ internal sealed class LinkedProfile
     }
     public void Apply(Mix mix)
     {
+        if(mix.SystemDrive && mix.Enabled && mix.Master>0 && !moduleAvailable())
+            throw new IOException(Lang.T("Модуль Sacred Master недоступен. Сбросьте усиление на 0 дБ и подключите модуль заново."));
         string text=Format(mix);
         if(text!=last) ProfileFiles.Replace(path,Encoding.ASCII.GetBytes(text),()=>Verify(last));
         else ProfileFiles.Retry(path,()=>{ Verify(last); return true; });

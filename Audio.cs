@@ -20,11 +20,14 @@ internal sealed class Mix
     public int Bass;
     internal bool LegacyBass;
     public int Master;
+    // Only an explicitly opted-in APO profile can enable the system effect.
+    // Never infer it from saved controls or a preset, even at +48 dB.
+    public bool SystemDrive;
     public int[] Bands = new int[10];
     public bool Enabled = true;
     public bool Auto = true;
 
-    public Mix Copy() => new Mix { Bass = Bass, LegacyBass=LegacyBass, Bands = (int[])Bands.Clone(), Master = Master, Enabled = Enabled, Auto = Auto };
+    public Mix Copy() => new Mix { Bass = Bass, LegacyBass=LegacyBass, Bands = (int[])Bands.Clone(), Master = Master, SystemDrive=SystemDrive, Enabled = Enabled, Auto = Auto };
     public void Tone(int index)
     {
         Bass = Tones[index][0];
@@ -60,13 +63,23 @@ internal sealed class Mix
     public int Reserve => Auto && Peak > 0 ? (int)Math.Ceiling(Peak) + 1 : 0;
     public const int MaxMaster=48;
     public int Preamp => Math.Min(MaxMaster,Master) - Reserve;
-    // APO has no sample limiter. Even in manual mode, don't export a curve
-    // whose highest point exceeds unity. This is not a true-peak limiter.
-    public int SystemPreamp => Math.Min(Preamp, -(int)Math.Ceiling(Math.Max(0,Peak)));
-    // The system already applies the EQ. Only give the local sample limiter
-    // the part of the requested master boost not applied by the system.
-    public int SystemMaster => SystemPreamp-Math.Min(-Reserve,-(int)Math.Ceiling(Math.Max(0,Peak)));
+    // Keep the EQ itself within unity, even if the optional effect fails to load.
+    int FlatPreamp => Math.Min(-Reserve,-(int)Math.Ceiling(Math.Max(0,Peak)));
+    public int SystemPreamp => SystemDrive?FlatPreamp:Math.Min(Preamp, -(int)Math.Ceiling(Math.Max(0,Peak)));
+    // Never apply the same gain in the file player and the system effect.
+    public int SystemMaster => SystemDrive?Master:SystemPreamp-FlatPreamp;
+    public int SystemLevel => SystemPreamp+(SystemDrive?Master:0);
     public int LocalBoost => Math.Max(0,Master-SystemMaster);
+    public void SetSystemDrive(bool on) { SystemDrive=on; Master=0; }
+    public void RestoreFavorite(Mix favorite)
+    {
+        Bass=favorite.Bass;
+        LegacyBass=false;
+        Master=SystemDrive==favorite.SystemDrive?favorite.Master:0;
+        Auto=favorite.Auto;
+        Enabled=favorite.Enabled;
+        Bands=(int[])favorite.Bands.Clone();
+    }
     public bool Risk => Enabled && Peak + Preamp > 0;
     public string Encode() => string.Join(",", new[] { Enabled ? 1 : 0, Auto ? 1 : 0, Bass, Master }.Concat(Bands));
     public static Mix Decode(string line,bool preserveLegacyMaster=false)
@@ -108,10 +121,12 @@ internal sealed class Settings
                 Dots=options.Length>3 && options[3]=="1";
                 VolumeWarnings=options.Length<5 || options[4]!="0";
                 Locale=options.Length>5 && Lang.Codes.Contains(options[5]) ? options[5] : "en";
+                if(Favorite!=null) Favorite.SystemDrive=options.Length>6 && options[6]=="system";
             }
         }
     }
-    public string Snapshot() => $"{Current.Encode()}\r\n{Favorite?.Encode()}\r\n{Theme},{Speed},{(Live?1:0)},{(Dots?1:0)},{(VolumeWarnings?1:0)},{Locale}";
+    public string Snapshot() => $"{Current.Encode()}\r\n{Favorite?.Encode()}\r\n{Theme},{Speed},{(Live?1:0)},{(Dots?1:0)},{(VolumeWarnings?1:0)},{Locale}"+
+        (Favorite?.SystemDrive==true?",system":"");
     public void Save(string data)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path));

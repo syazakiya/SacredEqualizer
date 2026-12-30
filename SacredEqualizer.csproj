@@ -51,6 +51,9 @@
     <EmbeddedResource Include="bin\lib\net35\NAudio.dll">
       <LogicalName>NAudio.dll</LogicalName>
     </EmbeddedResource>
+    <EmbeddedResource Include="bin\native\SacredMaster1.dll">
+      <LogicalName>SacredMaster1.dll</LogicalName>
+    </EmbeddedResource>
   </ItemGroup>
   <PropertyGroup Condition="'$(Tests)' == 'true'">
     <OutputType>Exe</OutputType>
