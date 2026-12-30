@@ -23,6 +23,9 @@ internal static class Tests
         {
             CultureInfo.CurrentCulture = new CultureInfo("ru-RU");
             ApoTests.Run();
+            SpectrumTests.Run();
+            AudioSetup.CopyVerified(Stream.Null);
+            Console.WriteLine("FFT and embedded setup tests passed");
             var mix=new Mix();
             Assert(!mix.Profile().Contains("GraphicEQ") && mix.Profile().Contains("Preamp: 0 dB"),"Flat");
             for(int i=0;i<Mix.Names.Length;i++)
@@ -49,6 +52,9 @@ internal static class Tests
             Icon();
             var window=new Studio(true);
             var view=(Canvas)window.Preview;
+            var dials=((Canvas)view.Children.OfType<Border>().First(b=>b.Child is Canvas).Child).Children.OfType<Fader>().ToArray();
+            Assert(dials[0].Drag(0,32,false)==10 && dials[1].Drag(0,-23,false)==-10,"Fast drag");
+            Assert(dials[0].Drag(0,30,true)==3 && dials[1].Drag(0,1000,false)==24,"Precision and clamping");
             Capture(view,"preview.png");
             var setup=view.Children.OfType<Button>().Single(b=>b.Content.ToString()=="Подключить");
             setup.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
@@ -61,8 +67,9 @@ internal static class Tests
     }
     static void Capture(FrameworkElement view,string path)
     {
-        view.Measure(new Size(1000,792)); view.Arrange(new Rect(0,0,1000,792)); view.UpdateLayout();
-        File.WriteAllBytes(path,Png(view,1000,792));
+        var size=new Size(view.Width,view.Height);
+        view.Measure(size); view.Arrange(new Rect(size)); view.UpdateLayout();
+        File.WriteAllBytes(path,Png(view,(int)view.Width,(int)view.Height));
     }
     static byte[] Png(Visual visual,int width,int height)
     {

@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -14,8 +15,8 @@ using static SacredEqualizer.Art;
 
 [assembly: AssemblyTitle("Sacred Equalizer")]
 [assembly: AssemblyProduct("Sacred Equalizer")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
 
 namespace SacredEqualizer;
 
@@ -36,18 +37,19 @@ internal sealed class Studio : Window
     readonly Settings settings = new();
     Mix Mix => settings.Current;
     readonly Fader bass = new("Бас",true,true), master = new("Общее усиление",true);
-    readonly Ribbon ribbon = new();
+    readonly Analyzer analyzer = new();
     readonly Fader[] bands = new Fader[10];
     readonly Button[] tones = new Button[Mix.Names.Length];
-    readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromMilliseconds(125) };
-    readonly Canvas page = new() { Width = 1000, Height = 792, Background = Ink("#F4F5F9") };
+    readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromMilliseconds(75) };
+    Task pending=Task.CompletedTask;
+    readonly Canvas page = new() { Width = 1080, Height = 650, Background = Ink("#08090B") };
     readonly TextBlock status, gain;
     readonly Button power, protect, connect, favorite;
     readonly Border hero;
     Border sheet;
     Apo apo;
     bool linked, confirmed, failed;
-    const string Blue = "#1769ED", Dark = "#1C2030", Muted = "#656B7F", Pale = "#E8EBF3";
+    const string Blue = "#60E7D3", Light = "#EEF0F6", Muted = "#A1A9BA", Tile = "#202329", Base = "#0B1013";
 
     static T Place<T>(Canvas host, T element, double x, double y, double width = 0, double height = 0) where T : FrameworkElement
     {
@@ -55,14 +57,14 @@ internal sealed class Studio : Window
         if(height>0) element.Height=height;
         Canvas.SetLeft(element,x); Canvas.SetTop(element,y); host.Children.Add(element); return element;
     }
-    static TextBlock Text(Canvas host,string text,double x,double y,double size=14,string color=Dark,bool bold=false)
+    static TextBlock Text(Canvas host,string text,double x,double y,double size=13,string color=Light,bool bold=false)
     {
         return Place(host,new TextBlock { Text=text, FontSize=size, Foreground=Ink(color), FontWeight=bold ? FontWeights.SemiBold : FontWeights.Normal },x,y);
     }
     static ControlTemplate ButtonTemplate()
     {
         var round = new FrameworkElementFactory(typeof(Border));
-        round.SetValue(Border.CornerRadiusProperty,new CornerRadius(13));
+        round.SetValue(Border.CornerRadiusProperty,new CornerRadius(5));
         round.SetValue(Border.BackgroundProperty,new TemplateBindingExtension(BackgroundProperty));
         var child = new FrameworkElementFactory(typeof(ContentPresenter));
         child.SetValue(HorizontalAlignmentProperty,HorizontalAlignment.Center);
@@ -78,16 +80,16 @@ internal sealed class Studio : Window
         return template;
     }
     static readonly ControlTemplate Rounded = ButtonTemplate();
-    static Button ActionButton(Canvas host,string title,double x,double y,double width,Action click,string bg=Pale,string fg=Dark,double height=36)
+    static Button ActionButton(Canvas host,string title,double x,double y,double width,Action click,string bg=Tile,string fg=Light,double height=29)
     {
         var btn = Place(host,new Button { Content=title, Template=Rounded, Foreground=Ink(fg),Background=Ink(bg),
-            FontWeight=FontWeights.SemiBold, FontSize=14, Cursor=Cursors.Hand },x,y,width,height);
+            FontWeight=FontWeights.SemiBold, FontSize=12.5, Cursor=Cursors.Hand },x,y,width,height);
         btn.Click += (_,_) => click();
         return btn;
     }
     static void Highlight(Button btn, bool primary)
     {
-        btn.Background=Ink(primary?Blue:Pale); btn.Foreground=Ink(primary?"#FFFFFF":Dark);
+        btn.Background=Ink(primary?Blue:Tile); btn.Foreground=Ink(primary?Base:Light);
     }
     public Studio(bool preview = false)
     {
@@ -99,61 +101,75 @@ internal sealed class Studio : Window
         double scale = Math.Min(1,Math.Min((work.Height-24)/page.Height,(work.Width-24)/page.Width));
         Width=page.Width*scale; Height=page.Height*scale;
         Content=new Viewbox { Child=page };
-        var drag=Place(page,new Border { Background=Brushes.Transparent },0,0,1000,82);
+        var drag=Place(page,new Border { Background=Ink("#0D0E11") },0,0,1080,45);
         drag.MouseLeftButtonDown += (_,e) => { if (e.LeftButton == MouseButtonState.Pressed) DragMove(); };
-        Place(page,new Mark { IsHitTestVisible=false },32,22,40,40);
-        Text(page,Title,84,23,25,Dark,true).IsHitTestVisible=false;
-        status=Text(page,"",334,31,14,Muted);
+        Place(page,new Mark { IsHitTestVisible=false },18,11,23,23);
+        Text(page,Title,50,11,15,Light,true).IsHitTestVisible=false;
+        Text(page,"1.1",178,14,11,Muted).IsHitTestVisible=false;
+        status=Text(page,"",466,13,12,Muted);
         status.Width=384; status.TextAlignment=TextAlignment.Right;
-        connect=ActionButton(page,"Подключить",734,24,126,Setup,Blue,"#FFFFFF");
-        ActionButton(page,"\uE921",884,22,40,()=>WindowState=WindowState.Minimized,"#00FFFFFF",Muted,40).FontFamily=new FontFamily("Segoe MDL2 Assets");
-        ActionButton(page,"\uE8BB",932,22,40,Close,"#00FFFFFF",Muted,40).FontFamily=new FontFamily("Segoe MDL2 Assets");
+        connect=ActionButton(page,"Подключить",865,9,108,Setup,Blue,Base,27);
+        ActionButton(page,"\uE921",991,2,42,()=>WindowState=WindowState.Minimized,"#00FFFFFF",Muted,40).FontFamily=new FontFamily("Segoe MDL2 Assets");
+        ActionButton(page,"\uE8BB",1034,2,42,Close,"#00FFFFFF",Muted,40).FontFamily=new FontFamily("Segoe MDL2 Assets");
 
         var face=new Canvas();
-        hero=Place(page,new Border { Child=face,Background=Gradient("#111828","#19152C",15),CornerRadius=new CornerRadius(28) },32,84,936,254);
-        Place(face,ribbon,212,0,512,254);
-        Place(face,bass,28,14); Place(face,master,666,14);
+        hero=Place(page,new Border { Child=face,Background=Gradient("#181A1F","#0F1013",90),CornerRadius=new CornerRadius(9),BorderBrush=Ink("#2A2C32"),BorderThickness=new Thickness(1) },16,55,1048,225);
+        Place(face,new Border { Background=Ink("#080A0E"),CornerRadius=new CornerRadius(5),BorderBrush=Ink("#282D36"),BorderThickness=new Thickness(1) },213,12,620,199);
+        Text(face,"АНАЛИЗАТОР",228,21,11,Muted,true);
+        var live=ActionButton(face,"Спектр",665,18,75,()=>{},height:23);
+        var eq=ActionButton(face,"Кривая EQ",743,18,81,()=>{},height:23);
+        void Mode(bool showLive) { Highlight(live,showLive); Highlight(eq,!showLive); analyzer.SetLive(showLive); }
+        live.Click+=(_,_)=>Mode(true); eq.Click+=(_,_)=>Mode(false);
+        Highlight(live,true);
+        Place(face,analyzer,221,45,600,164);
+        if(!preview) {
+            Loaded+=(_,_)=>analyzer.Listen(true);
+            StateChanged+=(_,_)=>analyzer.Listen(WindowState!=WindowState.Minimized);
+            Closed+=(_,_)=>analyzer.Listen(false);
+        }
+        Place(face,bass,-13,1); Place(face,master,817,1);
         bass.Adjust += v=>Edit(m=>m.Bass=v);
         master.Adjust += v=>Edit(m=>m.Master=v);
-        Text(page,"Пресеты",36,367,15,Muted,true);
-        int tx=121;
-        int[] widths = {87,116,101,79,83,100};
+        Text(page,"ПРЕСЕТЫ",22,298,11,Muted,true);
+        int tx=107;
+        int[] widths = {95,119,110,95,100,112};
         for(int i=0;i<tones.Length;i++)
         {
             int id=i;
-            tones[i]=ActionButton(page,Mix.Names[i],tx,360,widths[i],()=>Edit(m=>m.Tone(id)));
+            tones[i]=ActionButton(page,Mix.Names[i],tx,292,widths[i],()=>Edit(m=>m.Tone(id)));
             tx+=widths[i]+8;
         }
-        favorite=ActionButton(page,"Мой звук",tx,360,108,Recall);
-        ActionButton(page,"Сохранить",tx+116,360,112,Favorite,"#DFEAFE",Blue).ToolTip="Записать текущие уровни в «Мой звук»";
+        favorite=ActionButton(page,"Мой звук",tx,292,108,Recall);
+        ActionButton(page,"＋  Сохранить",930,292,134,Favorite,"#152627",Blue).ToolTip="Записать текущие уровни в «Мой звук»";
 
         var panel=new Canvas();
-        Place(page,new Border { Background=Brushes.White,CornerRadius=new CornerRadius(26),Child=panel },32,417,936,300);
-        Text(panel,"Эквалайзер",26,17,22,Dark,true);
-        Text(panel,"10 полос  ·  ±12 дБ",170,25,14,Muted);
-        ActionButton(panel,"Сбросить всё",652,15,126,Reset,"#F1F4F9",Muted);
-        power=ActionButton(panel,"",790,15,120,()=>Edit(m=>m.Enabled=!m.Enabled));
+        Place(page,new Border { Background=Ink("#111317"),CornerRadius=new CornerRadius(9),Child=panel,BorderBrush=Ink("#2C2E34"),BorderThickness=new Thickness(1) },16,333,1048,265);
+        Text(panel,"Эквалайзер",18,10,17,Light,true);
+        Text(panel,"10 полос  ·  ±12 дБ",137,14,12,Muted);
+        ActionButton(panel,"Сбросить всё",794,8,118,Reset,Tile,Muted);
+        power=ActionButton(panel,"",920,8,108,()=>Edit(m=>m.Enabled=!m.Enabled));
         power.ToolTip="Включить или обойти всю обработку Sacred Equalizer";
         foreach(int db in new[]{12,6,0,-6,-12})
         {
-            double y=168-db*6;
-            Text(panel,Signed(db),23,y-9,12,Muted);
-            Place(panel,new Border { Background=Ink(db==0 ? "#D0D8E6":"#EEF0F5") },63,y,838,1);
+            double y=146-db*6;
+            Text(panel,Signed(db),19,y-9,12,Muted);
+            Place(panel,new Border { Background=Ink(db==0 ? "#373D48":"#20242B") },55,y,972,1);
         }
         string[] labels={"31","63","125","250","500","1 кГц","2 кГц","4 кГц","8 кГц","16 кГц"};
         for(int i=0;i<10;i++)
         {
             int id=i;
-            var f = bands[i] = Place(panel,new Fader(labels[i]),63+i*84,74);
+            var f = bands[i] = Place(panel,new Fader(labels[i],index:i),60+i*98,52);
             f.Adjust += v=>Edit(m=>m.Bands[id]=v);
         }
-        Text(panel,"Гц",23,258,13,Muted);
-        protect=ActionButton(page,"",32,736,225,()=>Edit(m=>m.Auto=!m.Auto));
+        Text(panel,"Гц",19,236,12,Muted);
+        protect=ActionButton(page,"",16,610,196,()=>Edit(m=>m.Auto=!m.Auto));
         protect.ToolTip="Снижает общий уровень на величину максимального подъёма частот с запасом 1 дБ. Усилитель прибавляется отдельно.";
-        gain=Text(page,"",274,743,14,Muted);
-        ActionButton(page,"Экспорт .txt",837,736,131,Export,"#00FFFFFF",Blue);
-        timer.Tick += (_,_)=>Flush();
-        Closing += (_,_)=> { if(timer.IsEnabled) Flush(); };
+        gain=Text(page,"",229,615,13,Muted);
+        Text(page,"Shift + мышь  ·  точная настройка",704,616,12,Muted);
+        ActionButton(page,"Экспорт .txt",951,610,113,Export,Tile,Light);
+        timer.Tick += (_,_)=>StartWrite();
+        Closing += (_,_)=>Flush();
         PreviewKeyDown += (_,e)=> { if(e.Key==Key.Escape && sheet!=null) HideSheet(); };
         if(!preview)
         {
@@ -171,7 +187,7 @@ internal sealed class Studio : Window
     }
     void Refresh()
     {
-        bass.Value=Mix.Bass; master.Value=Mix.Master; ribbon.Set(Mix.Bass,Mix.Master);
+        bass.Value=Mix.Bass; master.Value=Mix.Master; analyzer.Set(Mix);
         hero.Opacity=Mix.Enabled ? 1 : .59;
         for(int i=0;i<bands.Length;i++) bands[i].Value=Mix.Bands[i];
         bool saved = settings.Favorite?.Encode()==Mix.Encode();
@@ -180,16 +196,31 @@ internal sealed class Studio : Window
         Highlight(favorite,saved && !named);
         favorite.Opacity=settings.Favorite==null ? .55 : 1;
         power.Content=Mix.Enabled ? "●   Включён" : "○   Выключен";
-        power.Background=Ink(Mix.Enabled?"#DCF7E9":Pale); power.Foreground=Ink(Mix.Enabled?"#09764A":Muted);
+        power.Background=Ink(Mix.Enabled?"#13312C":Tile); power.Foreground=Ink(Mix.Enabled?"#5CECBD":Muted);
         protect.Content="Автокомпенсация: "+(Mix.Auto?"вкл.":"выкл.");
         protect.Foreground=Ink(Mix.Auto?Blue:Muted);
         gain.Text=Mix.Enabled ? "Предусиление: "+Signed(Mix.Preamp)+" дБ"+(Mix.Risk?"     •     Возможна перегрузка":"") : "Обработка выключена";
-        gain.Foreground=Ink(Mix.Risk?"#BD4703":Muted);
+        gain.Foreground=Ink(Mix.Risk?"#FFA263":Muted);
         status.Text=failed ? "Профиль не синхронизирован" : linked ? "●  Профиль подключён к APO" : "Звук Windows пока не меняется";
-        status.Foreground=Ink(failed ? "#BD4703" : linked ? "#08744D" : Muted);
+        status.Foreground=Ink(failed ? "#FFA263" : linked ? "#68EEC6" : Muted);
         connect.Content=linked ? "Настройки" : "Подключить"; Highlight(connect,!linked || failed);
     }
-    bool Ask(string message) => MessageBox.Show(this,message,Title,MessageBoxButton.YesNo,MessageBoxImage.Warning,MessageBoxResult.No)==MessageBoxResult.Yes;
+    bool Ask(string message)=>Notice(message,true);
+    bool Notice(string message,bool confirm=false)
+    {
+        var host=new StackPanel { Margin=new Thickness(24) };
+        var dialog=new Window { Owner=this, Title=Title, WindowStartupLocation=WindowStartupLocation.CenterOwner,
+            WindowStyle=WindowStyle.None,ResizeMode=ResizeMode.NoResize,Width=458,SizeToContent=SizeToContent.Height,
+            Background=Ink("#17191F"),ShowInTaskbar=false,Content=new Border { Child=host, BorderBrush=Ink("#454A54"),BorderThickness=new Thickness(1) } };
+        host.Children.Add(new TextBlock { Text=Title, FontSize=15, FontWeight=FontWeights.SemiBold,Foreground=Ink(Blue) });
+        host.Children.Add(new TextBlock { Text=message, TextWrapping=TextWrapping.Wrap, Foreground=Ink(Light), FontSize=14, Margin=new Thickness(0,16,0,22) });
+        var footer=new Canvas { Height=32 };
+        host.Children.Add(footer);
+        if(confirm) ActionButton(footer,"Отмена",172,0,108,()=>dialog.DialogResult=false).IsCancel=true;
+        ActionButton(footer,confirm?"Подтвердить":"Понятно",288,0,118,()=>dialog.DialogResult=true,Blue,Base);
+        dialog.PreviewKeyDown+=(_,e)=> { if(e.Key==Key.Escape) dialog.DialogResult=false; };
+        return dialog.ShowDialog()==true;
+    }
     bool Approve(Mix next, bool force=false)
     {
         if(!next.Enabled || !(next.Risk || next.Master>0 || !next.Auto) || (confirmed && !force)) return true;
@@ -204,16 +235,31 @@ internal sealed class Studio : Window
         settings.Current=next; Refresh();
         if(!timer.IsEnabled) timer.Start();
     }
-    void Flush()
+    async void StartWrite()
     {
+        if(!pending.IsCompleted) return;
         timer.Stop();
+        string data=settings.Snapshot(), profile=Mix.Profile();
+        var target=linked?apo:null;
+        var write=pending=Task.Run(()=>{ settings.Save(data); target?.Update(profile); });
         try
         {
-            settings.Save();
-            if(linked) { apo.Update(Mix.Profile()); failed=false; }
-            Refresh();
+            await write;
+            if(write==pending && failed) { failed=false; Refresh(); }
         }
-        catch(Exception ex) { failed=true; Refresh(); Error(ex); }
+        catch(Exception ex) { if(write==pending) WriteError(ex); }
+    }
+    void WriteError(Exception ex)
+    {
+        pending=Task.CompletedTask; timer.Stop(); failed=true; Refresh(); Error(ex);
+    }
+    void Flush()
+    {
+        try {
+            pending.GetAwaiter().GetResult();
+            if(timer.IsEnabled) { StartWrite(); pending.GetAwaiter().GetResult(); }
+            pending=Task.CompletedTask;
+        } catch(Exception ex) { WriteError(ex); }
     }
     void Reset()
     {
@@ -223,14 +269,14 @@ internal sealed class Studio : Window
     void Favorite()
     {
         if(settings.Favorite!=null && !Ask("Заменить сохранённый профиль «Мой звук»?")) return;
-        settings.Favorite=Mix.Copy();
-        try { settings.Save(); Refresh(); MessageBox.Show(this,"Профиль сохранён. Нажмите «Мой звук», чтобы вернуть эти настройки.",Title); }
+        Flush(); settings.Favorite=Mix.Copy();
+        try { settings.Save(settings.Snapshot()); Refresh(); Notice("Профиль сохранён. Нажмите «Мой звук», чтобы вернуть эти настройки."); }
         catch(Exception ex) { Error(ex); }
     }
     void Recall()
     {
         var f=settings.Favorite;
-        if(f==null) { MessageBox.Show(this,"Настройте звук и нажмите «Сохранить», чтобы создать свой профиль.",Title); return; }
+        if(f==null) { Notice("Настройте звук и нажмите «Сохранить», чтобы создать свой профиль."); return; }
         Edit(m=> { m.Bands=(int[])f.Bands.Clone();m.Master=f.Master;m.Bass=f.Bass;m.Auto=f.Auto;m.Enabled=f.Enabled; });
     }
     void Export()
@@ -248,7 +294,7 @@ internal sealed class Studio : Window
     void Error(Exception ex)
     {
         Mouse.Capture(null);
-        MessageBox.Show(this,ex.Message+(ex is UnauthorizedAccessException?"\n\nПроверьте права записи в папку config. Если доверяете сборке, попробуйте запустить Sacred Equalizer от имени администратора.":""),Title,MessageBoxButton.OK,MessageBoxImage.Warning);
+        Notice(ex.Message+(ex is UnauthorizedAccessException?"\n\nПроверьте права записи в папку config. Если доверяете сборке, попробуйте запустить Sacred Equalizer от имени администратора.":""));
     }
     void HideSheet()
     {
@@ -257,37 +303,49 @@ internal sealed class Studio : Window
         foreach(UIElement el in page.Children) el.IsEnabled=true;
         connect.Focus();
     }
+    bool installing;
+    async void Install()
+    {
+        if(installing) return;
+        if(!AudioSetup.Supported) {
+            try { Process.Start(new ProcessStartInfo("https://sourceforge.net/projects/equalizerapo/files/1.4.2/") { UseShellExecute=true }); }
+            catch(Exception ex) { Error(ex); }
+            return;
+        }
+        installing=true;
+        Setup();
+        try { await Task.Run(AudioSetup.Install); }
+        catch(System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode==1223) { }
+        catch(Exception ex) { if(IsVisible) Error(ex); }
+        finally { installing=false; if(IsVisible && sheet!=null) Setup(); }
+    }
     void Setup()
     {
-        if(timer.IsEnabled) Flush();
+        Flush();
         if(sheet!=null) HideSheet();
         try { Scan(); Refresh(); } catch(Exception ex) { Error(ex); return; }
         foreach(UIElement el in page.Children) el.IsEnabled=false;
-        var box=new Canvas { Width=610,Height=476 };
-        sheet=Place(page,new Border { Background=Ink("#720A1024"), Child=new Border { Child=box,Width=610,Height=476,CornerRadius=new CornerRadius(26),Background=Brushes.White } },0,0,1000,792);
-        Text(box,"Звук Windows",32,24,26,Dark,true);
-        ActionButton(box,"×",536,24,42,HideSheet).Focus();
-        Text(box,apo==null?"Equalizer APO не найден":linked?"Профиль подключён к Equalizer APO":"Equalizer APO найден",33,73,16,apo==null ? Muted:Blue,true);
-        string instructions= "1.   Установите Equalizer APO с сайта проекта. В Device Selector\n      выберите выход ваших колонок. Микрофон не нужен.\n\n"+
-            "2.   Перезагрузите Windows, если установщик попросит.\n      Оставьте улучшения звука устройства включёнными.\n\n"+
-            "3.   Нажмите «Проверить», затем «Подключить». Для проверки\n      включите музыку и уменьшите усиление до −12 дБ.";
-        Text(box,instructions,32,112,16);
-        var note=Text(box,linked ? "Закрытие приложения сохраняет эффект. Чтобы убрать его, отключите профиль. Статус показывает связь с файлом конфигурации." : "Будет создана копия config.txt и добавлена строка Include. Другие фильтры APO продолжают действовать. Убавьте громкость до подключения.",33,310,14,Muted);
-        note.Width=540; note.TextWrapping=TextWrapping.Wrap;
-        ActionButton(box,"Скачать APO  ↗",32,405,143,()=>{
-            try { Process.Start(new ProcessStartInfo("https://sourceforge.net/projects/equalizerapo/") { UseShellExecute=true }); }
-            catch(Exception ex) { Error(ex); }
-        });
-        ActionButton(box,linked?"Отключить":"Проверить",189,405,124,()=>{
+        var box=new Canvas { Width=560,Height=359 };
+        sheet=Place(page,new Border { Background=Ink("#B5000000"), Child=new Border { Child=box,Width=562,Height=361,CornerRadius=new CornerRadius(10),Background=Ink("#15171C"),BorderBrush=Ink("#383E4A"),BorderThickness=new Thickness(1) } },0,0,page.Width,page.Height);
+        Text(box,"Звук Windows",28,21,21,Light,true);
+        ActionButton(box,"×",496,21,36,HideSheet).Focus();
+        Text(box,installing?"Открыт мастер установки…":apo==null?AudioSetup.Supported?"Equalizer APO 1.4.2  ·  установщик уже в комплекте":"Установите Equalizer APO для вашей системы":linked?"Профиль подключён к Equalizer APO":"Equalizer APO найден",28,61,14,Blue,true);
+        string instructions=apo==null ? "Для обработки всего звука Windows нужен системный компонент Equalizer APO. Мастер установки запросит права администратора.\n\nВ Device Selector выберите выход колонок. Перезагрузите компьютер, если потребуется, и вернитесь сюда для подключения профиля." :
+            "Проверьте, что в Device Selector выбран выход для ваших колонок, а улучшения звука в Windows включены.\n\nДля проверки включите музыку и установите общее усиление −12 дБ. Звук должен стать тише.";
+        var help=Text(box,instructions,28,98,14); help.Width=504; help.TextWrapping=TextWrapping.Wrap;
+        var note=Text(box,linked ? "Закрытие приложения сохраняет эффект. Чтобы убрать его, отключите профиль. Статус показывает связь с файлом конфигурации." : "При подключении создаётся резервная копия config.txt. Другие фильтры APO продолжают действовать. Сначала убавьте громкость колонок.",28,230,13,Muted);
+        note.Width=504; note.TextWrapping=TextWrapping.Wrap;
+        if(installing) return;
+        ActionButton(box,linked?"Отключить":"Проверить",28,302,124,()=>{
             if(!linked) { Setup(); return; }
             if(!Ask("Убрать подключение Sacred Equalizer из config.txt? Громкость может измениться.")) return;
             try { apo.Disconnect(); Scan(); Refresh(); HideSheet(); } catch(Exception ex) { Error(ex); }
         });
-        ActionButton(box,linked?"Применить профиль":apo==null?"Закрыть":"Подключить",336,405,242,()=>{
-            if(apo==null) { HideSheet(); return; }
+        ActionButton(box,linked?"Применить профиль":apo==null?AudioSetup.Supported?"Установить компонент":"Сайт Equalizer APO ↗":"Подключить",327,302,205,()=>{
+            if(apo==null) { Install(); return; }
             if(!Approve(Mix,true)) return;
-            try { settings.Save(); apo.Connect(Mix.Profile()); Scan(); Refresh(); HideSheet(); }
+            try { settings.Save(settings.Snapshot()); apo.Connect(Mix.Profile()); Scan(); Refresh(); HideSheet(); }
             catch(Exception ex) { Error(ex); }
-        },Blue,"#FFFFFF");
+        },Blue,Base);
     }
 }

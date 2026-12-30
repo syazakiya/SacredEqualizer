@@ -25,6 +25,9 @@
     <Reference Include="PresentationCore" />
     <Reference Include="PresentationFramework" />
     <Compile Include="*.cs" />
+    <EmbeddedResource Include="bin\EqualizerAPO-x64-1.4.2.exe">
+      <LogicalName>EqualizerAPO-x64-1.4.2.exe</LogicalName>
+    </EmbeddedResource>
   </ItemGroup>
   <PropertyGroup Condition="'$(Tests)' == 'true'">
     <OutputType>Exe</OutputType>

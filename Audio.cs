@@ -48,6 +48,7 @@ internal sealed class Mix
         }
         return Math.Round(gain + Bass * Shelf[i], 2);
     }
+    public double GainAtBand(int band) => Gain(Array.IndexOf(Knots,Hz[band]));
     public double Peak => Enumerable.Range(0, Knots.Length).Max(Gain);
     public int Reserve => Auto && Peak > 0 ? (int)Math.Ceiling(Peak) + 1 : 0;
     public int Preamp => Master - Reserve;
@@ -89,10 +90,11 @@ internal sealed class Settings
         Current = Mix.Decode(rows[0]);
         if (rows.Length > 1) Favorite = Mix.Decode(rows[1]);
     }
-    public void Save()
+    public string Snapshot() => Current.Encode() + (Favorite == null ? "" : "\r\n" + Favorite.Encode());
+    public void Save(string data)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path));
-        File.WriteAllText(path + ".tmp", Current.Encode() + (Favorite == null ? "" : "\r\n" + Favorite.Encode()));
+        File.WriteAllText(path + ".tmp", data);
         if (File.Exists(path)) File.Replace(path + ".tmp", path, null);
         else File.Move(path + ".tmp", path);
     }
