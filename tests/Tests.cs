@@ -22,12 +22,17 @@ internal static class Tests
         try
         {
             CultureInfo.CurrentCulture = new CultureInfo("ru-RU");
-            ApoTests.Run();
+            Program.RegisterAudio();
+            PlayerTests.Run();
+            if(Environment.GetEnvironmentVariable("SACRED_TEST_OUTPUT")=="1") {
+                PlayerTests.SilentPlayback();
+                Console.WriteLine("Silent playback, pause, seek and EOF passed");
+            }
+            Console.WriteLine("Audio DSP and WAV tests passed");
             SpectrumTests.Run();
-            AudioSetup.CopyVerified(Stream.Null);
-            Console.WriteLine("FFT and embedded setup tests passed");
+            Console.WriteLine("FFT tests passed");
             var mix=new Mix();
-            Assert(!mix.Profile().Contains("GraphicEQ") && mix.Profile().Contains("Preamp: 0 dB"),"Flat");
+            Assert(mix.Peak==0 && mix.Preamp==0,"Flat");
             for(int i=0;i<Mix.Names.Length;i++)
             {
                 mix.Tone(i);
@@ -35,30 +40,33 @@ internal static class Tests
                 for(int b=0;b<=24;b++)
                 {
                     mix.Bass=b;
-                    Assert(!mix.Risk && mix.Gain(0)==b+mix.Bands[0] && mix.Gain(15)==mix.Bands[9],"Compensation");
-                    var profile=mix.Profile();
-                    Assert(!profile.Contains(",") && profile.Contains("Stage: post-mix"),"Formatting");
-                    Assert(profile==Mix.Decode(mix.Encode()).Profile(),"Round trip");
+                    Assert(!mix.Risk && mix.GainAtBand(0)==b+mix.Bands[0] && mix.GainAtBand(9)==mix.Bands[9],"Compensation");
+                    Assert(mix.Encode()==Mix.Decode(mix.Encode()).Encode(),"Round trip");
                 }
             }
             mix.Tone(0);mix.Master=24;
-            Assert(mix.Risk && mix.Profile().Contains("Preamp: 24 dB"),"Amplifier");
+            Assert(mix.Risk && mix.Preamp==24,"Amplifier");
             mix.Enabled=false;
-            Assert(!mix.Profile().Contains("Preamp") && !mix.Risk,"Bypass");
+            Assert(!mix.Risk,"Bypass");
             mix.Enabled=true;mix.Master=0;mix.Bass=24;mix.Auto=false;
-            Assert(mix.Risk && mix.Profile().Contains("31 24;"),"Bass boost");
-            Console.WriteLine("APO and EQ tests passed");
+            Assert(mix.Risk && mix.GainAtBand(0)==24,"Bass boost");
+            Console.WriteLine("EQ tests passed");
             var app = new Application();
             Icon();
             var window=new Studio(true);
             var view=(Canvas)window.Preview;
-            var dials=((Canvas)view.Children.OfType<Border>().First(b=>b.Child is Canvas).Child).Children.OfType<Fader>().ToArray();
-            Assert(dials[0].Drag(0,32,false)==10 && dials[1].Drag(0,-23,false)==-10,"Fast drag");
-            Assert(dials[0].Drag(0,30,true)==3 && dials[1].Drag(0,1000,false)==24,"Precision and clamping");
+            var surface=view.Children.OfType<Canvas>().First();
+            var dials=((Canvas)surface.Children.OfType<Border>().First(b=>b.Child is Canvas).Child).Children.OfType<Fader>().ToArray();
+            Assert(dials[0].Drag(0,50,false)==10 && dials[1].Drag(0,-37.5,false)==-10,"Normal drag");
+            Assert(dials[0].Drag(0,36,true)==3 && dials[1].Drag(0,1000,false)==24,"Precision and clamping");
             Capture(view,"preview.png");
-            var setup=view.Children.OfType<Button>().Single(b=>b.Content.ToString()=="Подключить");
-            setup.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            window.ShowDrawer(true);
             Capture(view,"bin/Tests/setup.png");
+            var drawer=view.Children.OfType<Canvas>().Last();
+            foreach(string tip in new[]{"Медленно","Сиреневый","Быстро"})
+                drawer.Children.OfType<Button>().Single(b=>b.Content.ToString()==tip || (string)b.ToolTip==tip).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert(Art.Accent==Art.Themes[2] && dials[0].Speed==2,"Appearance controls");
+            window.ShowDrawer(false);
             window.Close();
             Console.WriteLine("WPF smoke test passed");
             return 0;

@@ -6,10 +6,11 @@ if not exist "%VSWHERE%" goto missing
 for /f "usebackq tokens=*" %%i in (`"%VSWHERE%" -latest -products * -requires Microsoft.Component.MSBuild -property installationPath`) do set "BUILD=%%i\MSBuild\Current\Bin\MSBuild.exe"
 if not exist "%BUILD%" goto missing
 if not exist bin mkdir bin
-if not exist bin\EqualizerAPO-x64-1.4.2.exe (
-  curl.exe --proto "=https" -fL https://downloads.sourceforge.net/project/equalizerapo/1.4.2/EqualizerAPO-x64-1.4.2.exe -o bin\EqualizerAPO-x64-1.4.2.exe || exit /b 1
+if not exist bin\naudio.zip (
+  curl.exe --proto "=https" -fL https://api.nuget.org/v3-flatcontainer/naudio/1.10.0/naudio.1.10.0.nupkg -o bin\naudio.zip || exit /b 1
 )
-powershell.exe -NoProfile -Command "if ((Get-FileHash 'bin\EqualizerAPO-x64-1.4.2.exe').Hash -ne '7403BE7427BBE1936A40DDED082829B6E217FC4F5990FEE5CBA501F0AE055AFA') {throw 'Equalizer APO checksum mismatch'}" || exit /b 1
+powershell.exe -NoProfile -Command "if ((Get-FileHash 'bin\naudio.zip').Hash -ne 'E4A80EED41DAD794695F9C114432DE4667D20BDFA80825AA94D159708CF29217') {throw 'NAudio checksum mismatch'}" || exit /b 1
+tar -xf bin\naudio.zip -C bin lib/net35/NAudio.dll || exit /b 1
 if /i "%~1"=="test" (
   "%BUILD%" SacredEqualizer.csproj /t:Rebuild /p:Tests=true /nologo /verbosity:minimal || exit /b 1
   bin\Tests\Tests.exe || exit /b 1

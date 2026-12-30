@@ -5,11 +5,15 @@ using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 
 namespace SacredEqualizer;
 
 internal static class Art
 {
+    public static readonly string[] Themes={"#64E5D5","#78BBFF","#B99BFF","#FF92C7","#FFA875","#F7D674","#E5E8F0"};
+    public static string Accent=Themes[0];
+    public static string Shade=>Accent==Themes[0]?"#A994FF":"#C0"+Accent.Substring(1);
     static readonly Dictionary<string,SolidColorBrush> palette = new();
     public static Color Color(string hex) => (Color)ColorConverter.ConvertFromString(hex);
     public static SolidColorBrush Ink(string hex)
@@ -31,7 +35,7 @@ internal static class Art
     }
     public static void Logo(DrawingContext dc)
     {
-        var pen = Stroke(Gradient("#3DEAD6", "#A58BFF",32),7);
+        var pen = Stroke(Gradient(Accent, Shade,32),7);
         dc.DrawGeometry(null,pen,Geometry.Parse("M 4,34 L 13,34 23,11 26,50 38,15 41,54 51,30 60,30"));
     }
 }
@@ -53,23 +57,25 @@ internal sealed class Fader : FrameworkElement
     readonly string caption;
     public event Action<int> Adjust;
     int value=int.MinValue;
-    readonly string tint;
-    public int Value
+    readonly int band;
+    public int Speed=1;
+    static readonly DependencyProperty VisualLevel=DependencyProperty.Register("VisualLevel",typeof(double),typeof(Fader),new FrameworkPropertyMetadata(0d,FrameworkPropertyMetadataOptions.AffectsRender));
+    double Level=>(double)GetValue(VisualLevel);
+    public void SetLevel(int target,bool animate)
     {
-        get => value;
-        set
-        {
-            if(this.value == value) return;
-            this.value = value;
-            AutomationProperties.SetName(this, caption + ": " + Art.Signed(value) + " дБ");
-            InvalidateVisual();
-        }
+        if(value==target) return;
+        double from=Level;
+        value=target;
+        AutomationProperties.SetName(this, caption + ": " + Art.Signed(value) + " дБ");
+        SetValue(VisualLevel,(double)target);
+        BeginAnimation(VisualLevel,animate && SystemParameters.ClientAreaAnimation ? new DoubleAnimation(from,target,TimeSpan.FromMilliseconds(220)) {
+            EasingFunction=new CubicEase { EasingMode=EasingMode.EaseOut },FillBehavior=FillBehavior.Stop } : null);
     }
     public Fader(string name, bool dial = false, bool bass = false, int index=0)
     {
         this.dial = dial; this.bass = bass; caption = name;
         min = bass ? 0 : dial ? -24 : -12; max = dial ? 24 : 12;
-        tint=Analyzer.Tints[index];
+        band=index;
         Width = dial ? 242 : 82; Height = dial ? 222 : 204;
         Focusable = true; Cursor = Cursors.ScrollNS;
         ToolTip = name + " · тяните вверх или вниз, двойной щелчок — 0 дБ" + (dial ? " · Shift — точно" : "");
@@ -92,9 +98,21 @@ internal sealed class Fader : FrameworkElement
         }
         e.Handled = true;
     }
-    protected override void OnMouseWheel(MouseWheelEventArgs e) { Set(value + Math.Sign(e.Delta)); e.Handled = true; }
+    int wheel;
+    protected override void OnMouseWheel(MouseWheelEventArgs e)
+    {
+        wheel+=e.Delta;
+        int steps=wheel/120; wheel%=120;
+        if(steps!=0) Set(value+steps);
+        e.Handled=true;
+    }
     double y0, position;
-    internal double Drag(double from, double delta, bool fine) => Math.Max(min,Math.Min(max,from+delta/(fine?10 : bass?3.2:2.3)));
+    internal double Drag(double from,double delta,bool fine)
+    {
+        double distance=Speed==0?8:Speed==1?5:3;
+        if(!bass) distance*=.75;
+        return Math.Max(min,Math.Min(max,from+delta/(fine?12:distance)));
+    }
     protected override void OnMouseLeftButtonDown(MouseButtonEventArgs e)
     {
         Focus(); e.Handled = true;
@@ -127,7 +145,7 @@ internal sealed class Fader : FrameworkElement
                 double a = (137+266*n)*Math.PI/180;
                 return center + new Vector(Math.Cos(a)*r,Math.Sin(a)*r);
             }
-            var accent = bass ? Art.Gradient("#38E9B8","#5AD3FF",-55) : Art.Gradient("#8873FF","#E592FF",-53);
+            var accent = Art.Gradient(Art.Accent,Art.Shade,-55);
             void Arc(double n, Brush brush)
             {
                 if(n <= 0) return;
@@ -139,20 +157,12 @@ internal sealed class Fader : FrameworkElement
                 }
                 dc.DrawGeometry(null, Art.Stroke(brush,6),shape);
             }
-            double fraction = ((IsMouseCaptured?position:value)-min)/(max-min);
-            var lit=Art.Stroke(Art.Ink(bass?"#61EBD8":"#C497FF"),1.45);
-            var dim=Art.Stroke(Art.Ink("#494F5B"),1.45);
-            for(int i=0;i<=48;i++)
-            {
-                dc.DrawLine(i/48.0<=fraction?lit:dim,At(i/48.0,86),At(i/48.0,i%6==0 ? 92:88));
-            }
+            double fraction = ((IsMouseCaptured?position:Level)-min)/(max-min);
             Arc(1,Art.Ink("#292C32")); Arc(fraction,accent);
             var p = At(fraction,77);
             dc.DrawEllipse(Art.Ink("#30FFFFFF"),null,p,12,12);
             dc.DrawEllipse(Brushes.White,null,p,hover?7:5.5,hover?7:5.5);
             dc.DrawEllipse(Art.Gradient(hover?"#3C404B":"#292C33","#0B0C10",90), new Pen(Art.Ink(hover?"#8189A0":"#43464F"),1),center,66,66);
-            dc.DrawEllipse(null,new Pen(Art.Ink("#16181D"),2),center,60,60);
-            dc.DrawLine(Art.Stroke(Art.Ink(bass?"#66F5DA":"#CA9BFF"),3),At(fraction,54),At(fraction,62));
             Art.Label(dc,Art.Signed(value),40,"#FFFFFF",120,86,true);
             Art.Label(dc,"дБ",15,"#BDC2D7",121,121);
             Art.Label(dc,Art.Signed(min),12,"#ABB0C8",63,170);
@@ -161,20 +171,12 @@ internal sealed class Fader : FrameworkElement
         }
         else
         {
-            double y = 94 - value*6;
+            double y = 94 - Level*6;
+            string tint=Analyzer.Tint(band);
             var accent = Art.Ink(tint);
-            dc.DrawLine(Art.Stroke(Art.Ink("#353941"),6),new Point(41,22),new Point(41,166));
-            dc.DrawLine(Art.Stroke(Art.Ink("#07080B"),4),new Point(41,22),new Point(41,166));
+            dc.DrawLine(Art.Stroke(Art.Ink("#363943"),4),new Point(41,22),new Point(41,166));
             dc.DrawLine(Art.Stroke(accent,4),new Point(41,94),new Point(41,y));
-            var ticks=new Pen(Art.Ink("#464A53"),1);
-            for(int i=0;i<=24;i++){
-                double tickY=22+i*6;
-                dc.DrawLine(ticks,new Point(i%3==0?24:28,tickY),new Point(32,tickY));
-                dc.DrawLine(ticks,new Point(50,tickY),new Point(i%3==0?58:54,tickY));
-            }
-            dc.DrawRoundedRectangle(Art.Ink("#99000000"),null,new Rect(25,y-9,32,23),4,4);
-            dc.DrawRoundedRectangle(Art.Gradient("#505460","#191B21",90),new Pen(hover?accent:Art.Ink("#686D77"),1),new Rect(26,y-10,30,20),3,3);
-            dc.DrawRectangle(accent,null,new Rect(27,y-1,28,2));
+            dc.DrawRoundedRectangle(hover?accent:Art.Ink("#E1E5EF"),null,new Rect(30,y-5,22,10),5,5);
             Art.Label(dc,caption,13,"#E7EBF4",41,193,true);
             Art.Label(dc,Art.Signed(value),14,tint,41,0,true);
         }

@@ -25,8 +25,12 @@
     <Reference Include="PresentationCore" />
     <Reference Include="PresentationFramework" />
     <Compile Include="*.cs" />
-    <EmbeddedResource Include="bin\EqualizerAPO-x64-1.4.2.exe">
-      <LogicalName>EqualizerAPO-x64-1.4.2.exe</LogicalName>
+    <Reference Include="NAudio">
+      <HintPath>bin\lib\net35\NAudio.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <EmbeddedResource Include="bin\lib\net35\NAudio.dll">
+      <LogicalName>NAudio.dll</LogicalName>
     </EmbeddedResource>
   </ItemGroup>
   <PropertyGroup Condition="'$(Tests)' == 'true'">

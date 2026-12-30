@@ -10,20 +10,22 @@ internal sealed class Analyzer : FrameworkElement
 {
     public static readonly string[] Tints = {"#4FEAC5","#47E4DD","#4DD9F5","#5CCAFF","#76B1FF","#889FFF","#A38AFF","#B58CFF","#CE8BFF","#E696EE"};
     readonly DispatcherTimer timer = new(DispatcherPriority.Background) { Interval=TimeSpan.FromMilliseconds(32) };
-    readonly float[] samples=new float[SpectrumSource.Count], levels=new float[SpectrumSource.Count];
+    readonly float[] levels=new float[SpectrumSource.Count];
     readonly Brush[] fills=new Brush[10];
-    SpectrumSource source;
+    public Func<float[]> Source;
     Mix mix;
     bool available, active, requested=true;
     public bool Live {get; private set;}=true;
-    public Analyzer()
+    public static string Tint(int i)=>Accent==Themes[0]?Tints[i]:Accent;
+    public Analyzer() { timer.Tick+=(_,_)=>Tick(); }
+    public void Recolor()
     {
         for(int i=0;i<10;i++)
         {
-            fills[i]=Gradient(Tints[i],"#32"+Tints[i].Substring(1),90);
+            fills[i]=Gradient(Tint(i),"#32"+Tint(i).Substring(1),90);
             fills[i].Freeze();
         }
-        timer.Tick+=(_,_)=>Tick();
+        InvalidateVisual();
     }
     public void Set(Mix value)
     {
@@ -41,21 +43,22 @@ internal sealed class Analyzer : FrameworkElement
         requested=enabled;
         if(enabled && Live)
         {
-            source??=new SpectrumSource();
             timer.Start();
         }
         else
         {
-            timer.Stop(); source?.Dispose(); source=null;
+            timer.Stop();
             available=active=false; Array.Clear(levels,0,levels.Length);
         }
     }
     void Tick()
     {
-        bool ok=source.Read(samples), signal=false;
-        for(int i=0;i<samples.Length;i++)
+        var samples=Source?.Invoke();
+        bool ok=samples!=null, signal=false;
+        for(int i=0;i<levels.Length;i++)
         {
-            levels[i]=Math.Max(samples[i],levels[i]-.055f);
+            float target=ok?samples[i]:0;
+            levels[i]+=(target-levels[i])*(target>levels[i]?.72f:.23f);
             signal|=levels[i]>.005f;
         }
         if(signal || active || ok!=available) InvalidateVisual();
@@ -91,9 +94,8 @@ internal sealed class Analyzer : FrameworkElement
                 double baseline=bars ? top+h : Y(0);
                 double px=left+2+k*spacing/4.0;
                 dc.DrawRectangle(fills[i],null,new Rect(px,Math.Min(py,baseline),10,Math.Abs(py-baseline)));
-                dc.DrawRectangle(Ink(Tints[i]),null,new Rect(px,py-1,10,2));
+                dc.DrawRectangle(Ink(Tint(i)),null,new Rect(px,py-1,10,2));
             }
         }
-        if(!bars && Live) Label(dc,available?"Пауза · показаны настройки EQ":"Настройки EQ · нет сигнала",11,"#ADB4C5",464,5);
     }
 }
