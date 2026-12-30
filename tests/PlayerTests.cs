@@ -78,6 +78,17 @@ internal static class PlayerTests
         processor.Read(buffer, 0, buffer.Length);
         for (int i = 0; i < buffer.Length; i++) Assert(buffer[i] == Tone(i, 1000), "bypass");
 
+        var live=Mix.Decode("1,1,24,48,12,4,2,-1,-2,-1,0,1,2,1");
+        processor=new Processor(new Signal(i=>Tone(i,64)),live);
+        processor.Read(buffer,0,buffer.Length);
+        var disabled=live.Copy(); disabled.Enabled=false;
+        processor.Desired=disabled;
+        // Let the crossfade and limiter release settle, then compare the raw samples.
+        var tail=new float[Rate*3];
+        processor.Read(tail,0,tail.Length);
+        for(int i=tail.Length-2048;i<tail.Length;i++)
+            Assert(Math.Abs(tail[i]-Tone(i+buffer.Length,64))<1e-6,"No residual bass after bypass");
+
         processor = new Processor(new Signal(i => i % 2 == 0 ? Tone(i / 2, 32) : 0, 2), bass);
         processor.Read(buffer, 0, buffer.Length);
         for (int i = 1; i < buffer.Length; i += 2) Assert(buffer[i] == 0, "channel isolation");

@@ -18,8 +18,8 @@ using static SacredEqualizer.Lang;
 
 [assembly: AssemblyTitle("Sacred Equalizer")]
 [assembly: AssemblyProduct("Sacred Equalizer")]
-[assembly: AssemblyVersion("2.1.4.0")]
-[assembly: AssemblyFileVersion("2.1.4.0")]
+[assembly: AssemblyVersion("2.1.5.0")]
+[assembly: AssemblyFileVersion("2.1.5.0")]
 
 namespace SacredEqualizer;
 
@@ -70,7 +70,7 @@ internal sealed class Studio : Window
     Mix PlaybackMix()=>linked==null?Mix:new Mix { Enabled=Mix.Enabled,Master=Mix.LocalBoost };
     readonly DispatcherTimer apply=new() { Interval=TimeSpan.FromMilliseconds(165) };
     Task write=Task.CompletedTask;
-    bool reading,closed,changed;
+    bool reading,closed,changed,writing;
     bool finishing,suspended;
     Tray tray;
     DateTime nextScan;
@@ -383,8 +383,10 @@ internal sealed class Studio : Window
                 save.Stop(); page.IsEnabled=false;
                 await Task.Yield();
                 try {
-                    await write;
-                    await Task.Run(()=>{ if(pendingMix!=null) linked?.Apply(pendingMix); if(data!=null) settings.Save(data); });
+                    try { await write; }
+                    catch(Exception) when(pendingMix!=null) { /* Still commit the latest edit on exit. */ }
+                    if(pendingMix!=null) await WriteProfile(pendingMix);
+                    if(data!=null) await Task.Run(()=>settings.Save(data));
                 } catch(Exception ex) { System.Diagnostics.Trace.WriteLine(ex.Message); }
                 finishing=true; Close();
             };
@@ -458,6 +460,12 @@ internal sealed class Studio : Window
     }
     void StartServices()
     {
+        if(linked!=null && !Mix.Enabled) {
+            // An update can restart the UI while the audio engine still has
+            // the previous EQ loaded. Re-announce the existing bypass once.
+            changed=true;
+            ApplySystem();
+        }
         SyncVisibility();
         if(!startingCheck) { startingCheck=true; CheckUpdates(); }
     }
@@ -563,18 +571,29 @@ internal sealed class Studio : Window
         if(!await MediaRemote.Command(media,delta,seconds)) { nextScan=DateTime.MinValue; return; }
         if(!closed) ScanMedia();
     }
+    async Task WriteProfile(Mix snapshot)
+    {
+        await Task.Run(()=>linked.Apply(snapshot));
+        if(snapshot.Enabled) return;
+        await Task.Delay(120);
+        if(!Mix.Enabled) await Task.Run(linked.NotifyBypass);
+    }
     async void ApplySystem()
     {
-        if(!write.IsCompleted || closed || Mouse.Captured is Fader) return;
+        if(writing || closed || !changed || (Mix.Enabled && Mouse.Captured is Fader)) return;
         apply.Stop(); changed=false;
         var snapshot=Mix;
-        try { await (write=Task.Run(()=>linked.Apply(snapshot))); }
+        writing=true;
+        try { await (write=WriteProfile(snapshot)); }
         catch(Exception ex) {
             if(closed) return;
             write=Task.CompletedTask;
-            if(changed && ex.InnerException is IOException busy && ProfileFiles.Busy(busy)) return;
+            if(changed) return; // Never roll back a newer power-off request.
             apply.Stop(); changed=false;
             settings.Current=linked.Current; RenderMix(); ScheduleSave(); Error(ex);
+        } finally {
+            writing=false;
+            if(changed && !closed && !Mix.Enabled) ApplySystem();
         }
     }
     void StyleControls()
@@ -705,13 +724,17 @@ internal sealed class Studio : Window
             prompt.BeginAnimation(OpacityProperty,new DoubleAnimation(0,1,TimeSpan.FromMilliseconds(135)));
     }
     static bool IsBoost(Mix m)=>m.Enabled && (m.Risk || m.Master>0 || !m.Auto);
-    void WithVolumePermission(bool risky,Action action)
+    void WithVolumePermission(bool risky,Action action,string detail=null)
     {
         if(!settings.VolumeWarnings || !risky || volumeChoice==VolumeChoice.Allowed) { action(); return; }
         if(volumeChoice==VolumeChoice.Declined) {
             Mouse.Capture(null);
             ShowDrawer(true);
             allowVolume.Focus();
+            return;
+        }
+        if(detail!=null) {
+            Notice("Громкость может вырасти",detail,action,acceptLabel:"Применить");
             return;
         }
         Notice("Громкость может вырасти",
@@ -730,11 +753,15 @@ internal sealed class Studio : Window
         bool lowering=next.Enabled && Mix.Enabled && next.Master<Mix.Master && jump<=0;
         void Commit() {
             ClearFeedback(); settings.Current=next; RenderMix(animate);
-            if(linked!=null && !preview) { changed=true; apply.Stop(); apply.Start(); }
+            if(linked!=null && !preview) {
+                changed=true; apply.Stop();
+                if(!next.Enabled) ApplySystem();
+                else apply.Start();
+            }
             ScheduleSave();
         }
-        if(maxRise>=12) Notice("Громкость может вырасти",F("На отдельных частотах усиление может вырасти на {0} дБ. Убавьте громкость перед подтверждением.",Math.Ceiling(maxRise)),Commit,acceptLabel:"Применить");
-        else WithVolumePermission(jump>=6 || (IsBoost(next) && !lowering),Commit);
+        WithVolumePermission(maxRise>=12 || jump>=6 || (IsBoost(next) && !lowering),Commit,
+            maxRise>=12?F("На отдельных частотах усиление может вырасти на {0} дБ. Убавьте громкость перед подтверждением.",Math.Ceiling(maxRise)):null);
     }
     void ScheduleSave() { save.Stop(); if(!preview) save.Start(); }
     void Save()
@@ -794,11 +821,10 @@ internal sealed class Studio : Window
         if(accepted.Length==0) { Notice("Выберите музыку","Выберите музыкальные файлы, например MP3, FLAC или WAV."); return; }
         ConfirmPlayback(()=>{ files=accepted; LoadTrack(0); });
     }
-    void ConfirmPlayback(Action start)
+    internal void ConfirmPlayback(Action start)
     {
-        if(Mix.Enabled && Mix.Master>=12)
-            Notice("Громкость может вырасти",F("Общее усиление: +{0} дБ. Убавьте громкость перед запуском трека.",Mix.Master),start,acceptLabel:"Применить");
-        else WithVolumePermission(IsBoost(Mix),start);
+        WithVolumePermission(IsBoost(Mix),start,Mix.Master>=12
+            ?F("Общее усиление: +{0} дБ. Убавьте громкость перед запуском трека.",Mix.Master):null);
     }
     void LoadTrack(int i)
     {

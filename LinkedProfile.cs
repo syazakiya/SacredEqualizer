@@ -83,14 +83,28 @@ internal sealed class LinkedProfile
         if(includeState) text.AppendLine(State+m.Encode());
         return text.ToString();
     }
+    void Verify(string expected)
+    {
+        if(!Linked(config) || (File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0 || File.ReadAllText(path)!=expected)
+            throw new IOException("Системный профиль изменился. Перезапустите Sacred Equalizer для синхронизации.");
+    }
+    // APO watches the entire config directory. It can start a reload on the
+    // temporary file, before the atomic replacement has finished. Re-notify it
+    // once, only for a still-owned, unchanged bypass. Never rewrite config.txt.
+    public void NotifyBypass()
+    {
+        if(Current.Enabled) return;
+        ProfileFiles.Retry(path,()=>{
+            Verify(last);
+            File.SetLastWriteTimeUtc(path,DateTime.UtcNow);
+            return true;
+        });
+    }
     public void Apply(Mix mix)
     {
         string text=Format(mix);
-        if(text==last) return;
-        ProfileFiles.Replace(path,Encoding.ASCII.GetBytes(text),()=>{
-            if(!Linked(config) || (File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0 || File.ReadAllText(path)!=last)
-                throw new IOException("Системный профиль изменился. Перезапустите Sacred Equalizer для синхронизации.");
-        });
+        if(text!=last) ProfileFiles.Replace(path,Encoding.ASCII.GetBytes(text),()=>Verify(last));
+        else ProfileFiles.Retry(path,()=>{ Verify(last); return true; });
         last=text; Current=mix; NeedsCorrection=false;
     }
 }

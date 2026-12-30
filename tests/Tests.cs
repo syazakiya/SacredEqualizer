@@ -24,6 +24,7 @@ internal static class Tests
             CultureInfo.CurrentCulture = new CultureInfo("ru-RU");
             Program.RegisterAudio();
             TestMigration();
+            TestSystemBypass();
             TestMediaAndRecovery();
             TestFileLocks();
             TestVersions();
@@ -275,13 +276,35 @@ internal static class Tests
                 Assert(prefs.Current.Enabled==prefs.VolumeWarnings,"Only apply the jump immediately when warnings are off");
                 reopened.Close();
                 prefs.Load();
+                prefs.Current=Mix.Decode("1,1,24,48,12,4,2,-1,-2,-1,0,1,2,1");
+                var loud=new Studio(true,prefs);
+                var root=(Canvas)loud.Preview;
+                var controls=(Canvas)root.Children[0];
+                bool started=false;
+                loud.ConfirmPlayback(()=>started=true);
+                Assert(started==!prefs.VolumeWarnings,"Playback honors saved warning preference");
+                if(prefs.VolumeWarnings) ClickPrompt(root,Lang.T("Отмена"));
+                if(!prefs.VolumeWarnings) {
+                    var panels=EqPanels(controls);
+                    var master=panels[0].Children.OfType<Fader>().Last();
+                    master.Set(0); master.Set(48);
+                    Assert(prefs.Current.Master==48 && controls.IsEnabled,"No prompt for a large master gain change");
+                    master.Set(0);
+                    var band=panels[1].Children.OfType<Fader>().ElementAt(4);
+                    band.Set(-12); band.Set(12);
+                    Assert(prefs.Current.Bands[4]==12 && controls.IsEnabled,"No prompt for a large band change");
+                    controls.Children.OfType<Button>().Single(b=>(string)b.ToolTip==Lang.T("Выключить обработку")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    Assert(!prefs.Current.Enabled && controls.IsEnabled,"Bypass a large boost with warnings disabled");
+                }
+                loud.Close();
+                prefs.Load();
             }
             Console.WriteLine("Persistent volume warnings off/on passed");
         } finally { File.Delete(file); }
     }
     static void TestDrag()
     {
-        var prefs=new Settings { Locale="ru",VolumeWarnings=false };
+        var prefs=new Settings { Locale="ru",VolumeWarnings=true };
         var studio=new Studio(true,prefs);
         var root=(Canvas)studio.Preview;
         var sections=EqPanels((Canvas)root.Children[0]);
@@ -293,7 +316,7 @@ internal static class Tests
         dial.Set(-24);
         Assert(prefs.Current.Master==0,"Master ignores negative inputs");
         dial.Set(100);
-        Assert(prefs.Current.Master==0,"Confirm large boost even if warnings are disabled");
+        Assert(prefs.Current.Master==0,"Confirm large boost with warnings enabled");
         ClickPrompt(root,"Отмена");
         Assert(prefs.Current.Master==0,"Cancel large boost");
         dial.Set(100); ClickPrompt(root,"Применить");
@@ -388,6 +411,38 @@ internal static class Tests
         retry.Failure(); Assert(!retry.CanOpen("A") && retry.CanOpen("B"),"Broken endpoint suspension");
         retry.Failure(); retry.Stable(); Assert(retry.Failure()==2500,"Retry recovery");
         Console.WriteLine("Browser, source selection and output retry tests passed");
+    }
+    static void TestSystemBypass()
+    {
+        var folder=Directory.CreateDirectory(Path.Combine(Path.GetTempPath(),Guid.NewGuid().ToString("N")));
+        try {
+            var profile=Path.Combine(folder.FullName,"SacredEqualizer.txt");
+            var config=Path.Combine(folder.FullName,"config.txt");
+            const string include="# Sacred Equalizer: managed include\r\nInclude: SacredEqualizer.txt";
+            File.WriteAllText(config,include);
+            var boost=Mix.Decode("1,1,24,48,12,4,2,-1,-2,-1,0,1,2,1");
+            var off=boost.Copy(); off.Enabled=false;
+            File.WriteAllText(profile,LinkedProfile.Format(boost));
+            LinkedProfile Open()=>LinkedProfile.Open(folder.FullName,null);
+            var link=Open();
+            link.Apply(off);
+            var text=File.ReadAllText(profile);
+            Assert(File.ReadAllLines(profile).All(line=>line.StartsWith("#")),"No active filters in bypass");
+            link=Open();
+            Assert(link.Current.Encode()==off.Encode() && !link.NeedsCorrection,"Preserve disabled levels on update");
+            File.SetLastWriteTimeUtc(profile,DateTime.UtcNow.AddDays(-1));
+            var before=File.GetLastWriteTimeUtc(profile);
+            link.NotifyBypass();
+            Assert(File.GetLastWriteTimeUtc(profile)>before && File.ReadAllText(profile)==text && File.ReadAllText(config)==include,"Notify on restart without editing either file");
+            link.Apply(boost);
+            Assert(File.ReadAllText(profile).Contains("GraphicEQ:"),"Re-enable saved profile");
+            link.Apply(off);
+            File.WriteAllText(profile,"# external");
+            try { link.NotifyBypass(); throw new Exception("Notified an unrelated profile"); } catch(IOException) { }
+            try { link.Apply(off); throw new Exception("Ignored external edit to a cached bypass"); } catch(IOException) { }
+            Assert(File.ReadAllText(profile)=="# external","Never replace other profiles");
+            Console.WriteLine("System bypass, reload notification and external changes passed");
+        } finally { folder.Delete(true); }
     }
     static void TestMigration()
     {
