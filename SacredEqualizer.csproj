@@ -1,0 +1,39 @@
+<Project ToolsVersion="Current" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <Configuration Condition="'$(Configuration)' == ''">Release</Configuration>
+    <OutputType>WinExe</OutputType>
+    <AssemblyName>SacredEqualizer</AssemblyName>
+    <RootNamespace>SacredEqualizer</RootNamespace>
+    <TargetFrameworkVersion>v4.8</TargetFrameworkVersion>
+    <LangVersion>10</LangVersion>
+    <PlatformTarget>AnyCPU</PlatformTarget>
+    <Prefer32Bit>false</Prefer32Bit>
+    <OutputPath>bin\$(Configuration)\</OutputPath>
+    <ApplicationIcon Condition="'$(Tests)' != 'true'">app.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <Deterministic>true</Deterministic>
+    <Optimize>true</Optimize>
+    <DebugType>none</DebugType>
+    <CodePage>65001</CodePage>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="System" />
+    <Reference Include="System.Core" />
+    <Reference Include="System.Xml" />
+    <Reference Include="System.Xaml" />
+    <Reference Include="WindowsBase" />
+    <Reference Include="PresentationCore" />
+    <Reference Include="PresentationFramework" />
+    <Compile Include="*.cs" />
+  </ItemGroup>
+  <PropertyGroup Condition="'$(Tests)' == 'true'">
+    <OutputType>Exe</OutputType>
+    <AssemblyName>Tests</AssemblyName>
+    <StartupObject>SacredEqualizer.Tests</StartupObject>
+    <OutputPath>bin\Tests\</OutputPath>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(Tests)' == 'true'">
+    <Compile Include="tests\*.cs" />
+  </ItemGroup>
+  <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
+</Project>
