@@ -70,7 +70,14 @@ internal sealed class Fader : FrameworkElement
     public event Action<int> Adjust;
     // Preview the gesture locally. Only the final position can reach the audio thread or APO.
     int? dragStart;
-    internal void BeginDrag() => dragStart=value;
+    Point lastPointer;
+    bool? horizontal;
+    double position;
+    internal void BeginDrag(Point start=default)
+    {
+        dragStart=value; position=value; lastPointer=start;
+        horizontal=bass?false:null;
+    }
     internal void EndDrag(bool commit)
     {
         if(!dragStart.HasValue) return;
@@ -101,7 +108,7 @@ internal sealed class Fader : FrameworkElement
         min = dial ? 0 : -12; max = dial ? (bass ? 24 : Mix.MaxMaster) : 12;
         band=index;
         Width = dial ? 242 : 82; Height = dial ? 222 : 204;
-        Focusable = true; Cursor = Cursors.ScrollNS;
+        Focusable = true; Cursor = dial && !bass?Cursors.SizeAll:Cursors.ScrollNS;
         Localize();
         MouseEnter += (_,_) => InvalidateVisual(); MouseLeave += (_,_) => InvalidateVisual();
         IsKeyboardFocusedChanged += (_,_) => InvalidateVisual();
@@ -109,14 +116,13 @@ internal sealed class Fader : FrameworkElement
     public void Localize()
     {
         caption=dial?Lang.T(captionKey):captionKey.Replace("кГц",Lang.T("кГц"));
-        ToolTip=caption+Lang.T(" · тяните вверх или вниз, двойной щелчок — 0 дБ")+(dial?Lang.T(" · Shift — точно"):"");
+        ToolTip=caption+Lang.T(dial && !bass?" · тяните вверх или вправо для усиления, двойной щелчок — 0 дБ":" · тяните вверх или вниз, двойной щелчок — 0 дБ")+(dial?Lang.T(" · Shift — точно"):"");
         if(value!=int.MinValue) AutomationProperties.SetName(this,caption+": "+Art.Signed(value)+" "+Lang.T("дБ"));
         InvalidateVisual();
     }
     internal void Set(double v)
     {
         int result = Math.Max(min,Math.Min(max,(int)Math.Round(v)));
-        if(dial && !bass && value!=int.MinValue) result=Math.Min(result,(dragStart??value)+Mix.MaxRise);
         if(result==value) return;
         if(dragStart.HasValue) SetLevel(result,false);
         else Adjust?.Invoke(result);
@@ -125,7 +131,7 @@ internal sealed class Fader : FrameworkElement
     {
         switch(e.Key)
         {
-            case Key.Up: case Key.Right: if(!e.IsRepeat || !dial || bass) Set(value+1); break;
+            case Key.Up: case Key.Right: Set(value+1); break;
             case Key.Down: case Key.Left: Set(value-1); break;
             case Key.Home: case Key.D0: Set(0); break;
             default: return;
@@ -133,25 +139,17 @@ internal sealed class Fader : FrameworkElement
         e.Handled = true;
     }
     int wheel;
-    int wheelStart,lastWheel;
-    bool scrolling;
-    internal void Scroll(int steps,int timestamp)
+    internal void Scroll(int delta)
     {
-        if(dial && !bass && steps>0) {
-            // One wheel burst counts as one gesture, including free-spinning wheels.
-            if(!scrolling || unchecked((uint)(timestamp-lastWheel))>400) wheelStart=value;
-            scrolling=true; lastWheel=timestamp;
-            Set(Math.Min(value+steps,wheelStart+Mix.MaxRise));
-        } else { scrolling=false; Set(value+steps); }
+        wheel+=delta;
+        int steps=wheel/120; wheel%=120;
+        if(steps!=0) Set(value+steps);
     }
     protected override void OnMouseWheel(MouseWheelEventArgs e)
     {
-        wheel+=e.Delta;
-        int steps=wheel/120; wheel%=120;
-        if(steps!=0) Scroll(steps,e.Timestamp);
+        Scroll(e.Delta);
         e.Handled=true;
     }
-    double y0, position;
     internal double Drag(double from,double delta,bool fine)
     {
         double distance=Speed==0?8:Speed==1?5:3;
@@ -162,15 +160,15 @@ internal sealed class Fader : FrameworkElement
     {
         Focus(); e.Handled = true;
         if(e.ClickCount == 2) { Set(0); return; }
-        y0 = e.GetPosition(this).Y; position = value;
         if(!CaptureMouse()) return;
-        BeginDrag();
-        if(!dial) Set((94-y0)/6);
+        BeginDrag(e.GetPosition(this));
+        if(!dial) Set((94-lastPointer.Y)/6);
     }
     protected override void OnMouseLeftButtonUp(MouseButtonEventArgs e)
     {
         if(!IsMouseCaptured) return;
         e.Handled=true;
+        if(dial) MoveDrag(e.GetPosition(this),(Keyboard.Modifiers & ModifierKeys.Shift)!=0);
         ReleaseMouseCapture();
     }
     protected override void OnLostMouseCapture(MouseEventArgs e)
@@ -181,11 +179,21 @@ internal sealed class Fader : FrameworkElement
     protected override void OnMouseMove(MouseEventArgs e)
     {
         if(!IsMouseCaptured) return;
-        double y = e.GetPosition(this).Y;
-        if(!dial) { Set((94-y)/6); return; }
-        position=Drag(position,y0-y,(Keyboard.Modifiers & ModifierKeys.Shift)!=0);
-        if(!bass && dragStart.HasValue) position=Math.Min(position,dragStart.Value+Mix.MaxRise);
-        y0=y;
+        MoveDrag(e.GetPosition(this),(Keyboard.Modifiers & ModifierKeys.Shift)!=0);
+    }
+    internal void MoveDrag(Point pointer,bool fine)
+    {
+        if(!dragStart.HasValue) return;
+        if(!dial) { Set((94-pointer.Y)/6); return; }
+        var delta=pointer-lastPointer;
+        // Choose one axis per Master gesture. Small sideways movements during
+        // a vertical drag must not add gain or reverse its direction.
+        if(!horizontal.HasValue) {
+            if(Math.Max(Math.Abs(delta.X),Math.Abs(delta.Y))<2) return;
+            horizontal=Math.Abs(delta.X)>Math.Abs(delta.Y);
+        }
+        position=Drag(position,horizontal.Value?delta.X:-delta.Y,fine);
+        lastPointer=pointer;
         Set(position);
         InvalidateVisual();
     }

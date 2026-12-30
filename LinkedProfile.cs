@@ -3,6 +3,7 @@ using System.IO;
 using System.Linq;
 using System.Globalization;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Win32;
 
@@ -64,11 +65,18 @@ internal sealed class LinkedProfile
         for(int version=1;version<=MasterModule.Version;version++) {
             if(last.StartsWith(Header+DriveMarker+version+"\r\n",StringComparison.Ordinal)) mix.DriveVersion=version;
         }
+        bool Exact(Mix m) {
+            if(last==Format(m,state!=null)) return true;
+            // 2.1.9 also loaded V4 at 0 dB. Accept only that exact old form
+            // for migration, never an arbitrary plug-in or parameter line.
+            return state!=null && m.Enabled && m.DriveVersion==4 && m.Master==0 &&
+                last==Render(m,true,m.SystemPreamp,oldZero:true);
+        }
         bool Matches(Mix m) {
             m.LegacyBass=false;
-            if(last==Format(m,state!=null)) return true;
+            if(Exact(m)) return true;
             m.LegacyBass=m.Bass>0;
-            return last==Format(m,state!=null) || (!m.SystemDrive && last==Render(m,state!=null,m.Master-m.Reserve));
+            return Exact(m) || (!m.SystemDrive && last==Render(m,state!=null,m.Master-m.Reserve));
         }
         if(!Matches(mix)) {
             if(state!=null) throw new InvalidDataException("Системный профиль изменён другой программой. Автоматическая запись отключена.");
@@ -82,14 +90,14 @@ internal sealed class LinkedProfile
         }
         // First verify the exact original including its DLL and normalized Drive.
         // Keep the version marker for the upgrade button, never arm the old DSP.
-        if(mix.Enabled && mix.SystemDrive && !mix.LegacyDrive && mix.Master>0 && !ModuleReady(mix))
+        if(mix.UsesSystemEffect && !mix.LegacyDrive && !ModuleReady(mix))
             mix.SetSystemDrive(false);
-        if(mix.LegacyDrive || (mix.Enabled && mix.SystemDrive && mix.Master>Mix.MaxRise) || mix.Master<0 || last!=Format(mix,state!=null)) mix.Master=0;
+        if(mix.LegacyDrive || (mix.Enabled && mix.SystemDrive && mix.Master>Mix.MaxRestoredMaster) || mix.Master<0 || last!=Format(mix,state!=null)) mix.Master=0;
         NeedsCorrection=mix.Enabled && last!=Format(mix,state!=null);
         Current=mix;
     }
     internal static string Format(Mix m,bool includeState=true) => Render(m,includeState,m.SystemPreamp);
-    static string Render(Mix m,bool includeState,int preamp)
+    static string Render(Mix m,bool includeState,int preamp,bool oldZero=false)
     {
         var text=new StringBuilder(Header);
         if(m.SystemDrive) text.AppendLine(DriveMarker+m.DriveVersion);
@@ -105,7 +113,7 @@ internal sealed class LinkedProfile
                 var points=Mix.Knots.Select((hz,i)=>hz+" "+m.Gain(i).ToString("0.##",CultureInfo.InvariantCulture));
                 text.AppendLine("GraphicEQ: "+string.Join("; ",points));
             }
-            if(m.SystemDrive && (!m.LegacyDrive || m.Master>0)) {
+            if(m.UsesSystemEffect || oldZero) {
                 string drive=(Math.Min(Mix.MaxMaster,m.Master)/(double)Mix.MaxMaster).ToString("0.########",CultureInfo.InvariantCulture);
                 text.AppendLine("VSTPlugin: Library "+MasterModule.FileName(m.DriveVersion)+" Drive "+drive);
             }
@@ -127,6 +135,9 @@ internal sealed class LinkedProfile
     }
     internal void NotifyChange()
     {
+        // Current contains the proposed reset until the user accepts it. Do not
+        // make the host reload a stale effect from the original file.
+        if(NeedsCorrection) throw new IOException("Системный профиль изменился. Перезапустите Sacred Equalizer для синхронизации.");
         ProfileFiles.Retry(path,()=>{
             Verify(last);
             VerifyModule(Current);
@@ -153,14 +164,18 @@ internal sealed class LinkedProfile
     }
     void VerifyModule(Mix mix)
     {
-        // Legacy VST lines are read-only. V4's guard also runs at unity, so
-        // verify its payload before writing *any* active reference, even zero.
-        if(mix.Enabled && (mix.LegacyDrive?mix.Master!=0:!ModuleReady(mix)))
+        // The zero-gain escape path must work even with a missing or changed DLL.
+        if(mix.UsesSystemEffect && (mix.LegacyDrive || !ModuleReady(mix)))
             throw new IOException(Lang.T("Модуль Sacred Master недоступен. Подключите его заново или отключите усилитель."));
     }
-    public void Apply(Mix mix)
+    public void Apply(Mix mix,CancellationToken cancel=default)
     {
-        void VerifyWrite() { Verify(last); VerifyModule(mix); }
+        void VerifyWrite() {
+            cancel.ThrowIfCancellationRequested();
+            Verify(last); VerifyModule(mix);
+            cancel.ThrowIfCancellationRequested();
+        }
+        cancel.ThrowIfCancellationRequested();
         string text=Format(mix);
         if(text!=last) {
             VerifyModule(mix);

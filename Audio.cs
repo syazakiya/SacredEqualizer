@@ -24,6 +24,8 @@ internal sealed class Mix
     // Never infer it from saved controls or a preset, even at +48 dB.
     internal int DriveVersion;
     public bool SystemDrive=>DriveVersion!=0;
+    // Opting in at zero is only a selection; no system effect runs yet.
+    internal bool UsesSystemEffect=>Enabled && SystemDrive && Master>0;
     internal bool LegacyDrive=>SystemDrive && DriveVersion!=MasterModule.Version;
     public int[] Bands = new int[10];
     public bool Enabled = true;
@@ -64,7 +66,7 @@ internal sealed class Mix
     public double Peak=>Enumerable.Range(0,Knots.Length).Max(Gain);
     public int Reserve => Auto && Peak > 0 ? (int)Math.Ceiling(Peak) + 1 : 0;
     public const int MaxMaster=48;
-    public const int MaxRise=6;
+    public const int MaxRestoredMaster=6;
     public int Preamp => Math.Min(MaxMaster,Master) - Reserve;
     // Keep the EQ itself within unity, even if the optional effect fails to load.
     int FlatPreamp => Math.Min(-Reserve,-(int)Math.Ceiling(Math.Max(0,Peak)));
@@ -123,7 +125,7 @@ internal sealed class Settings
             local.Enabled=false;
             local.Master=0;
         }
-        if(!local.Enabled || local.Master>Mix.MaxRise) local.Master=0;
+        if(!local.Enabled || local.Master>Mix.MaxRestoredMaster) local.Master=0;
         Current=local;
         Favorite=rows.Length>1 && rows[1].Length>0?Mix.Decode(rows[1]):null;
         if(rows.Length>2) {

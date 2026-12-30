@@ -18,8 +18,8 @@ using static SacredEqualizer.Lang;
 
 [assembly: AssemblyTitle("Sacred Equalizer")]
 [assembly: AssemblyProduct("Sacred Equalizer")]
-[assembly: AssemblyVersion("2.1.9.0")]
-[assembly: AssemblyFileVersion("2.1.9.0")]
+[assembly: AssemblyVersion("2.1.10.0")]
+[assembly: AssemblyFileVersion("2.1.10.0")]
 
 namespace SacredEqualizer;
 
@@ -71,10 +71,12 @@ internal sealed class Studio : Window
     string preferredSource;
     OutputMeter meter;
     LinkedProfile linked;
-    // Keep the local guard at zero unless the system guard already handles the track.
-    Mix PlaybackMix()=>linked==null?Mix:new Mix { Enabled=Mix.Enabled && (!Mix.SystemDrive || Mix.LegacyDrive),Master=Mix.LocalBoost };
+    // Selecting the VST or waiting for an APO reload must never remove a
+    // track's local peak guard. Only the unhandled part of Master is local.
+    Mix PlaybackMix()=>linked==null?Mix:new Mix { Enabled=Mix.Enabled,Master=Mix.LocalBoost };
     readonly DispatcherTimer apply=new() { Interval=TimeSpan.FromMilliseconds(165) };
     Task write=Task.CompletedTask;
+    CancellationTokenSource pendingBoost;
     bool reading,closed,changed,writing;
     bool finishing,suspended,retryDetection;
     Tray tray;
@@ -116,6 +118,7 @@ internal sealed class Studio : Window
     readonly TextBlock track,time,gain,caption;
     readonly TextBlock headroom;
     readonly Button masterMode;
+    int? displayedModule;
     bool connectingMaster,correcting;
     readonly Button gear,play,power,protect,favorite,display;
     readonly Border shade,progress,seek;
@@ -218,14 +221,8 @@ internal sealed class Studio : Window
         bass.Adjust+=v=>Edit(m=>{ m.LegacyBass=false; m.Bass=v; });
         master.Adjust+=v=>{
             if(!Mix.Enabled && v>0) return;
-            if(linked!=null && v>0 && (Mix.LegacyDrive || !linked.ModuleReady(Mix) || (!Mix.SystemDrive && !player.Loaded && v>Mix.SystemMaster))) ToggleMaster();
-            else {
-                // Debouncing must not join several adjustments into a single
-                // large system gain jump. Never queue the remainder for later.
-                if(linked!=null && Mix.SystemDrive && v>Mix.Master)
-                    v=Math.Min(v,linked.Current.SystemMaster+Mix.MaxRise);
-                if(v!=Mix.Master) Edit(m=>m.Master=v);
-            }
+            if(linked!=null && v>0 && (Mix.LegacyDrive || ModuleMissing() || (!Mix.SystemDrive && !player.Loaded && v>Mix.SystemMaster))) ToggleMaster();
+            else if(v!=Mix.Master) Edit(m=>m.Master=v);
         };
         Place(face,analyzer,222,35,600,164);
         analyzer.Source=()=>player.Loaded?player.Levels:meter?.Levels;
@@ -398,19 +395,19 @@ internal sealed class Studio : Window
                 settings.Current.Enabled=false; settings.Current.Master=0;
                 Loaded+=(_,_)=>Error(ex);
             }
-            Activated+=(_,_)=>{ if(!closed && !connectingMaster && linked!=null) ShowModuleState(); };
+            Activated+=(_,_)=>{ if(!closed && !connectingMaster && linked!=null) ShowModuleState(refresh:true); };
             Loaded+=async (_,_)=>{
                 tray??=new Tray(RequestRestore,()=>Dispatcher.BeginInvoke(new Action(Close)));
                 if(linked?.NeedsCorrection==true) {
                     // Do not show corrected controls as active until the old profile is fixed.
-                    Notice("Слишком высокое усиление","Поставьте музыку на паузу и убавьте громкость. Ограничить усиление старого профиля? При отмене плеер отключит обработку и закроется.",async ()=>{
+                    Notice("Сброс системного усилителя","Поставьте музыку на паузу и убавьте громкость. Убрать усилитель из старого профиля и сохранить EQ? При отмене обработка отключится и плеер закроется.",async ()=>{
                         correcting=true; BeginLoading();
                         try {
                             await (write=WriteProfile(Mix));
                             if(!closed) { EndLoading(); RenderMix(); ScheduleSave(); StartServices(); }
                         } catch(Exception ex) { if(!closed) { EndLoading(); MessageBox.Show(this,ex.Message,"Sacred Equalizer"); Close(); } }
                         finally { correcting=false; }
-                    },Close,"Ограничить усиление");
+                    },Close,"Сбросить до 0 дБ");
                     return;
                 }
                 bool intro=prompt==null && SystemParameters.ClientAreaAnimation;
@@ -427,6 +424,7 @@ internal sealed class Studio : Window
                 e.Cancel=true;
                 if(closed) return;
                 closed=true; apply.Stop(); clock.Stop(); feedback.Stop(); analyzer.Listen(false);
+                if(!restarting) pendingBoost?.Cancel();
                 meter?.Dispose(); meter=null;
                 foregroundUpdate?.Cancel();
                 var pendingMix=changed?Mix:null;
@@ -701,32 +699,38 @@ internal sealed class Studio : Window
         if(!await MediaRemote.Command(media,delta,seconds)) { nextScan=DateTime.MinValue; return; }
         if(!closed) ScanMedia();
     }
-    async Task WriteProfile(Mix snapshot)
+    async Task WriteProfile(Mix snapshot,CancellationToken cancel=default)
     {
         bool notify=linked.NeedsCorrection || !snapshot.Enabled ||
-            (linked.Current.Enabled && (snapshot.SystemMaster<linked.Current.SystemMaster || linked.Current.DriveVersion!=snapshot.DriveVersion));
-        await Task.Run(()=>linked.Apply(snapshot));
-        if(!notify) return;
-        await Task.Delay(120);
-        if((snapshot.Enabled && !closed && !changed) || (!snapshot.Enabled && !Mix.Enabled)) await Task.Run(linked.NotifyChange);
+            (linked.Current.Enabled && snapshot.SystemMaster<linked.Current.SystemMaster);
+        try {
+            await Task.Run(()=>linked.Apply(snapshot,cancel));
+            if(!notify) return;
+            await Task.Delay(120,cancel);
+            if((snapshot.Enabled && !closed && !changed) || (!snapshot.Enabled && !Mix.Enabled)) await Task.Run(linked.NotifyChange);
+        } catch(OperationCanceledException) when(cancel.IsCancellationRequested) { }
     }
     async void ApplySystem()
     {
-        if(writing || closed || !changed || (Mix.Enabled && Mouse.Captured is Fader)) return;
+        bool removing=linked.Current.UsesSystemEffect && !Mix.UsesSystemEffect;
+        if(writing || closed || !changed || (!removing && Mix.Enabled && Mouse.Captured is Fader)) return;
         apply.Stop(); changed=false;
         var snapshot=Mix;
         writing=true;
-        try { await (write=WriteProfile(snapshot)); }
+        if(snapshot.UsesSystemEffect) pendingBoost=new CancellationTokenSource();
+        try { await (write=WriteProfile(snapshot,pendingBoost?.Token??default)); }
         catch(Exception ex) {
             if(closed) return;
             write=Task.CompletedTask;
             if(changed) return; // Never roll back a newer power-off request.
             apply.Stop(); changed=false;
+            displayedModule=null;
             settings.Current=linked.InitialMix(); RenderMix(); ScheduleSave(); Error(ex);
         } finally {
+            pendingBoost?.Dispose(); pendingBoost=null;
             writing=false;
             if(changed && !closed) {
-                if(!Mix.Enabled) ApplySystem();
+                if(!Mix.Enabled || (snapshot.UsesSystemEffect && !Mix.UsesSystemEffect)) ApplySystem();
                 else if(!apply.IsEnabled) apply.Start();
             }
         }
@@ -803,14 +807,22 @@ internal sealed class Studio : Window
         warningToggle.Content=T("Предупреждения о громкости: ")+T(settings.VolumeWarnings?"вкл.":"выкл.");
         warningToggle.Foreground=Ink(settings.VolumeWarnings?Accent:Muted);
     }
-    void ShowModuleState()
+    // Only cache the UI indicator. Reading the DLL on every wheel tick stalls
+    // the dispatcher. LinkedProfile independently verifies every active write.
+    bool ModuleMissing(bool refresh=false)
+    {
+        if(refresh || displayedModule!=Mix.DriveVersion)
+            displayedModule=linked.ModuleReady(Mix)?Mix.DriveVersion:null;
+        return !displayedModule.HasValue;
+    }
+    void ShowModuleState(bool refresh=false)
     {
         masterMode.Visibility=linked!=null?Visibility.Visible:Visibility.Collapsed;
         if(linked==null) return;
-        bool missing=!linked.ModuleReady(Mix);
+        bool missing=ModuleMissing(refresh);
         masterMode.Content=T(missing?"Модуль недоступен  ›":Mix.LegacyDrive?"Обновить усилитель  ›":!Mix.Enabled?"Обработка отключена":
-            Mix.SystemDrive?(Mix.Master==0?"Усилитель готов · 0 дБ":"Усилитель Windows: вкл."):"Усилить весь звук  ›");
-        masterMode.Foreground=Ink(missing?"#FFB077":Mix.SystemDrive?Accent:Light);
+            Mix.SystemDrive?(Mix.Master==0?"Без усиления · 0 дБ":"Усилитель Windows: вкл."):"Усилить весь звук  ›");
+        masterMode.Foreground=Ink(missing?"#FFB077":Mix.UsesSystemEffect?Accent:Light);
         SetTip(masterMode,T(missing?"Восстановить усилитель":Mix.LegacyDrive?"Обновить усилитель  ›":!Mix.Enabled?"Включить обработку":Mix.SystemDrive?"Отключить усилитель":"Подключить усилитель"));
     }
     void MarkPresets()
@@ -894,7 +906,7 @@ internal sealed class Studio : Window
     void ToggleMaster()
     {
         if(closed || connectingMaster || linked==null) return;
-        bool missing=!linked.ModuleReady(Mix);
+        bool missing=ModuleMissing(refresh:true);
         if(!missing && !Mix.LegacyDrive) {
             if(!Mix.Enabled) { Edit(m=>m.Enabled=true); return; }
             if(Mix.SystemDrive) { Edit(m=>m.SetSystemDrive(false)); return; }
@@ -912,9 +924,8 @@ internal sealed class Studio : Window
             // restored: otherwise the old profile could reactivate its gain.
             if(writing) await write;
             if(closed || prompt!=null) return;
-            if(linked.Current.DriveVersion==MasterModule.Version) {
+            if(linked.Current.UsesSystemEffect || Mix.UsesSystemEffect) {
                 // Remove the VST reference entirely before restoring the DLL.
-                // V4 at zero is an active guard, not a disconnected plug-in.
                 apply.Stop(); changed=false;
                 var zero=Mix.Copy(); zero.SetSystemDrive(false);
                 await (write=WriteProfile(zero));
@@ -933,6 +944,7 @@ internal sealed class Studio : Window
         catch(Exception ex) {
             if(!closed) {
                 write=Task.CompletedTask;
+                displayedModule=null;
                 settings.Current=linked.InitialMix(); RenderMix(); ScheduleSave(); Error(ex);
             }
         }
@@ -950,17 +962,22 @@ internal sealed class Studio : Window
             maxRise=Math.Max(maxRise,jump+(next.Enabled?next.Gain(i):0)-(Mix.Enabled?Mix.Gain(i):0));
         bool lowering=next.Enabled && Mix.Enabled && next.Master<Mix.Master && jump<=0;
         void Commit() {
+            // Connecting at zero must not reload the audio engine just to add
+            // a comment. Persist the selection on the next edit or full exit.
+            bool selectionOnly=linked!=null && !writing && !changed && next.Master==0 && Mix.Master==0 &&
+                next.DriveVersion!=Mix.DriveVersion && next.LegacyBass==Mix.LegacyBass && next.Encode()==Mix.Encode();
             ClearFeedback(); settings.Current=next; RenderMix(animate);
-            if(linked!=null && !preview) {
+            if(linked!=null && !preview && !selectionOnly) {
                 changed=true; apply.Stop();
+                if(!next.UsesSystemEffect) pendingBoost?.Cancel();
                 if(!next.Enabled || lowering) ApplySystem();
                 if(changed && next.Enabled) apply.Start();
             }
             ScheduleSave();
         }
-        bool removesGuard=Mix.Enabled && Mix.SystemDrive && !Mix.LegacyDrive && (!next.Enabled || !next.SystemDrive);
+        bool removesGuard=Mix.UsesSystemEffect && (!next.Enabled || !next.SystemDrive);
         WithVolumePermission(removesGuard || maxRise>=12 || jump>=6 || (IsBoost(next) && !lowering),Commit,
-            maxRise>=12 || next.Master-Mix.Master>=Mix.MaxRise?F("На отдельных частотах усиление может вырасти на {0} дБ. Убавьте громкость перед подтверждением.",Math.Ceiling(maxRise)):null);
+            maxRise>=12 || next.Master-Mix.Master>=6?F("На отдельных частотах усиление может вырасти на {0} дБ. Убавьте громкость перед подтверждением.",Math.Ceiling(maxRise)):null);
     }
     void ScheduleSave() { save.Stop(); if(!preview) save.Start(); }
     void Save()

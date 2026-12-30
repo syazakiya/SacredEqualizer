@@ -66,7 +66,10 @@ static void sweep() {
             if(l[i]>=.08f) assert(a[i]<=l[i]*1.995263f);
             if(l[i]<=.00001f) assert(std::abs(20*std::log10(a[i]/l[i])-db)<.0001);
             if(l[i]<=.0001f) assert(a[i]<.0071f);
-            if(db==0 && l[i]<=.4f) assert(a[i]==l[i]);
+            if(db==0) {
+                assert(a[i]<=l[i] && std::abs(b[i])<=std::abs(r[i]));
+                if(l[i]<=.4f) assert(a[i]==l[i]);
+            }
             assert(a[i]==-4*b[i]);
             last[i]=a[i];
         }
