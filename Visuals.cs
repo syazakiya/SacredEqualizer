@@ -60,6 +60,7 @@ internal sealed class Mark : FrameworkElement
     }
 }
 
+#if !SETUP
 internal sealed class Fader : FrameworkElement
 {
     readonly bool dial, bass;
@@ -225,3 +226,4 @@ internal sealed class Fader : FrameworkElement
         }
     }
 }
+#endif

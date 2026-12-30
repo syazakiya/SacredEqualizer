@@ -1,0 +1,35 @@
+<Project ToolsVersion="Current" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <AssemblyName>SacredEqualizerSetup</AssemblyName>
+    <RootNamespace>SacredSetup</RootNamespace>
+    <TargetFrameworkVersion>v4.8</TargetFrameworkVersion>
+    <LangVersion>10</LangVersion>
+    <DefineConstants>SETUP</DefineConstants>
+    <PlatformTarget>AnyCPU</PlatformTarget>
+    <Prefer32Bit>false</Prefer32Bit>
+    <OutputPath>..\bin\Setup\</OutputPath>
+    <ApplicationIcon>..\app.ico</ApplicationIcon>
+    <ApplicationManifest>..\app.manifest</ApplicationManifest>
+    <Deterministic>true</Deterministic>
+    <Optimize>true</Optimize>
+    <DebugType>none</DebugType>
+    <CodePage>65001</CodePage>
+    <AppVersion Condition="'$(AppVersion)'==''">2.1.3</AppVersion>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="System;System.Core;System.Xml;System.Xaml;WindowsBase;PresentationCore;PresentationFramework;System.Windows.Forms" />
+    <Compile Include="*.cs" />
+    <Compile Include="..\Visuals.cs" />
+    <Resource Include="..\Onest-Regular.ttf;..\Onest-SemiBold.ttf;..\Onest-OFL.txt">
+      <Link>%(Filename)%(Extension)</Link>
+    </Resource>
+    <EmbeddedResource Include="..\bin\Setup\SacredEqualizer.msi"><LogicalName>Package.msi</LogicalName></EmbeddedResource>
+    <EmbeddedResource Include="Strings.tsv"><LogicalName>Strings.tsv</LogicalName></EmbeddedResource>
+  </ItemGroup>
+  <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
+  <Target Name="SetupVersion" BeforeTargets="CoreCompile">
+    <WriteLinesToFile File="$(IntermediateOutputPath)Version.cs" Overwrite="true" Lines="[assembly: System.Reflection.AssemblyVersion(&quot;$(AppVersion).0&quot;)]" />
+    <ItemGroup><Compile Include="$(IntermediateOutputPath)Version.cs" /></ItemGroup>
+  </Target>
+</Project>

@@ -1,12 +1,16 @@
 # Sacred Equalizer 2.1.3
 
-**[Download for Windows](https://github.com/syazakiya/SacredEqualizer/releases/latest/download/SacredEqualizer.exe)** · **Settings → Language**: English (default), Русский, Español, Deutsch, Français, Português (BR). The app remembers your choice. Local playback and the visualizer work without additional installation. System-wide EQ requires an existing Sacred Equalizer profile in Equalizer APO.
+**[Download the Windows installer](https://github.com/syazakiya/SacredEqualizer/releases/latest/download/SacredEqualizerSetup.exe)** · **Settings → Language**: English (default), Русский, Español, Deutsch, Français, Português (BR). The app remembers your choice. System-wide EQ requires an existing Sacred Equalizer profile in Equalizer APO.
 
 Музыкальный плеер с медиапанелью Spotify, 10-полосным эквалайзером, регулировкой баса и анализатором спектра. Работает на Windows 10 (1809 и новее) и Windows 11.
 
-**[Скачать SacredEqualizer.exe](https://github.com/syazakiya/SacredEqualizer/releases/latest/download/SacredEqualizer.exe)** · [Релизы](https://github.com/syazakiya/SacredEqualizer/releases)
+**[Скачать установщик для Windows](https://github.com/syazakiya/SacredEqualizer/releases/latest/download/SacredEqualizerSetup.exe)** · [Релизы](https://github.com/syazakiya/SacredEqualizer/releases)
 
-Скачайте и запустите один EXE-файл. Для русского интерфейса нажмите **⚙ → Language → Русский**. Язык меняется сразу и сохраняется после перезапуска. Для плеера, медиапанели и визуализации достаточно .NET Framework 4.8 или новее. Для изменения звука Spotify требуется уже подключённый системный профиль Sacred Equalizer в Equalizer APO.
+Закройте работающий Sacred Equalizer через меню в трее и запустите `SacredEqualizerSetup.exe`. Выберите папку, ярлык на рабочем столе и при желании автозапуск. Нажмите **Установить**. Мастер добавит приложение в меню «Пуск» текущего пользователя. Для удаления откройте **Параметры Windows → Приложения → Установленные приложения → Sacred Equalizer**.
+
+Чтобы снизить вероятность сбоев со звуком, рекомендуем перезагрузить компьютер перед первым запуском, особенно после изменения аудиодрайверов или эффектов. Мастер не перезагружает Windows автоматически и не меняет аудиодрайверы.
+
+Для русского интерфейса плеера нажмите **⚙ → Language → Русский**. Язык меняется сразу и сохраняется после перезапуска. Для плеера, медиапанели и визуализации достаточно .NET Framework 4.8 или новее. Для изменения звука Spotify требуется уже подключённый системный профиль Sacred Equalizer в Equalizer APO.
 
 ![Плеер Sacred Equalizer с эквалайзером и анализатором спектра](preview.png)
 
@@ -58,6 +62,8 @@
 ## Сборка из исходников
 
 Для сборки нужны Visual Studio 2022 или Build Tools с компонентами разработки классических приложений .NET, Windows 10/11 SDK и .NET Framework 4.8 Targeting Pack. Запустите `build.cmd` из папки проекта. Скрипт загружает NAudio из NuGet, проверяет SHA-256 и собирает `bin\Release\SacredEqualizer.exe`. Команда `build.cmd test` перед сборкой запускает тесты.
+
+Для сборки установщика запустите `build-setup.cmd` из корня проекта. Нужен .NET SDK 9 или новее. Скрипт собирает плеер, загружает WiX 4.0.6 в `bin\tools` и создаёт `SacredEqualizerSetup.exe` в корне проекта. Команда `build-setup.cmd package` упаковывает уже собранный плеер. Интеграционный тест `installer\TestSetup.ps1` выполняйте только на чистой системе: он временно устанавливает приложение для текущего пользователя и затем удаляет его.
 
 В плеер встроена библиотека [NAudio 1.10.0](https://www.nuget.org/packages/NAudio/1.10.0) © Mark Heath 2020, [Microsoft Public License (Ms-PL)](https://opensource.org/license/ms-pl/).
 
