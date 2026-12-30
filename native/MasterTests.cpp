@@ -22,9 +22,47 @@ struct Plugin {
 };
 extern "C" __declspec(dllimport) Plugin* VSTPluginMain(void*);
 
+// Simulated bass notes with short drum hits and a quieter midrange part.
+static double music(int db,bool dense=false) {
+    Plugin* p=VSTPluginMain(nullptr);
+    p->dispatch(p,0,0,0,nullptr,0);
+    p->dispatch(p,10,0,0,nullptr,48000);
+    p->set(p,0,db/48.f);
+    p->dispatch(p,12,0,1,nullptr,0);
+    double energy=0, dry=0;
+    float left[240],right[240]; float* channels[]={left,right};
+    for(int block=0;block<1200;block++) {
+        for(int i=0;i<240;i++) {
+            double t=(block*240+i)/48000.;
+            double kick=.73*std::exp(-26*std::fmod(t,.25));
+            const double track=(.12+kick)*std::sin(6.283185307*64*t)+.035*std::sin(6.283185307*830*t);
+            left[i]=right[i]=static_cast<float>(dense?.77*std::tanh(9*track):track);
+            if(block>=1000) dry+=left[i]*left[i];
+        }
+        p->render(p,channels,channels,240);
+        for(float sample:left) {
+            assert(std::isfinite(sample) && std::abs(sample)<=.790001f);
+            if(block>=1000) energy+=sample*sample;
+        }
+    }
+    p->dispatch(p,1,0,0,nullptr,0);
+    return 10*std::log10(energy/dry);
+}
+
 int main() {
     const int rates[]={44100,48000,96000,192000};
     const int gains[]={0,1,3,6,12,24,48};
+    double previous=0;
+    for(int db:gains) {
+        if(db==0) continue; // At 0 dB APO bypasses the module entirely.
+        const double measured=music(db);
+        const double compressed=music(db,true);
+        std::printf("Master %d: music RMS %+.3f dB, compressed %+.3f dB\n",db,measured,compressed);
+        assert(std::isfinite(compressed) && compressed<3 && compressed>-3);
+        if(db>=3) assert(measured>previous+.5);
+        if(db==24) assert(measured>5);
+        previous=measured;
+    }
     for(int rate:rates) for(int db:gains) {
         Plugin* p=VSTPluginMain(nullptr);
         assert(p && p->magic==0x56737450 && p->inputs==2 && p->outputs==2 && (p->flags&16) && p->params==1);

@@ -100,6 +100,18 @@ internal static class Tests
             spectrum.Source=()=>demo;
             for(int frame=0;frame<5;frame++) spectrum.Tick();
             Capture(view,"bin/Tests/main-ru.png");
+            var loader=view.Children.OfType<LoadingWave>().Single();
+            Assert(!loader.Active,"Preview has no startup overlay");
+            window.BeginLoading();
+            Capture(view,"bin/Tests/loading-ru.png");
+            Assert(loader.Active && loader.Animating==SystemParameters.ClientAreaAnimation,"Loading wave respects motion setting");
+            var center=loader.Child.TranslatePoint(new Point(loader.Child.RenderSize.Width/2,loader.Child.RenderSize.Height/2),view);
+            Assert(center==new Point(view.Width/2,view.Height/2),"Loading waveform centered");
+            loader.Animate(false);
+            Assert(!loader.Animating && loader.Active,"No background clock while minimized");
+            loader.Animate(true);
+            window.EndLoading();
+            Assert(!loader.Active && !loader.Animating,"Loading layer and clock released");
             spectrum.SetDots(true);
             Capture(view,"bin/Tests/dots.png");
             spectrum.SetDots(false);
@@ -452,7 +464,7 @@ internal static class Tests
             foreach(int level in Enumerable.Range(1,Mix.MaxMaster)) {
                 m=m.Copy(); m.Master=level;
                 string text=LinkedProfile.Format(m);
-                var vst=text.Split('\n').Single(x=>x.StartsWith("VSTPlugin: Library SacredMaster1.dll Drive "));
+                var vst=text.Split('\n').Single(x=>x.StartsWith("VSTPlugin: Library SacredMaster2.dll Drive "));
                 double drive=double.Parse(vst.Split(' ').Last(),CultureInfo.InvariantCulture);
                 Assert(text.IndexOf("GraphicEQ:")<text.IndexOf("VSTPlugin:") && Math.Abs(drive*48-level)<.00001,"System gain routing");
                 Assert(m.SystemLevel==baseline+level && m.SystemPreamp==baseline && m.LocalBoost==0,"No unprotected or double gain");
@@ -460,6 +472,23 @@ internal static class Tests
             link.Apply(m);
             link=Open();
             Assert(link.Current.SystemDrive && link.Current.Master==48 && !link.NeedsCorrection,"Drive profile round trip");
+            var oldDrive=m.Copy(); oldDrive.LegacyDrive=true;
+            var legacyText=LinkedProfile.Format(oldDrive);
+            File.WriteAllText(profile,legacyText);
+            link=Open();
+            Assert(link.Current.LegacyDrive && link.Current.Master==48 && !link.NeedsCorrection && File.ReadAllText(profile)==legacyText,"Read v1 without switching or altering the profile");
+            var upgraded=link.InitialMix();
+            upgraded.SetSystemDrive(true);
+            link.Apply(upgraded);
+            Assert(!Open().Current.LegacyDrive && Open().Current.Master==0 && !File.ReadAllText(profile).Contains("VSTPlugin:"),"Explicit upgrade starts at zero");
+            upgraded.RestoreFavorite(oldDrive);
+            Assert(upgraded.Master==0 && !upgraded.LegacyDrive,"Do not transfer legacy preset gain");
+            link.Apply(m);
+            var pending=m.Copy(); pending.Bass=8;
+            link.BypassOnExit(pending).GetAwaiter().GetResult();
+            var afterExit=Open().Current;
+            Assert(!afterExit.Enabled && afterExit.Master==48 && afterExit.Bass==8 && afterExit.SystemDrive && pending.Enabled,"Exit bypass retains levels and latest edits");
+            Assert(File.ReadAllLines(profile).All(x=>x.StartsWith("#")) && File.ReadAllText(config)==include,"Exit removes all active filters from the managed profile only");
             var prefs=new Settings(settings) { Favorite=m.Copy() };
             prefs.Save(prefs.Snapshot()); prefs=new Settings(settings); prefs.Load();
             var recalled=m.Copy(); recalled.RestoreFavorite(previous);
@@ -503,6 +532,7 @@ internal static class Tests
             Assert(File.ReadAllText(profile).Contains("GraphicEQ:"),"Re-enable saved profile");
             link.Apply(off);
             File.WriteAllText(profile,"# external");
+            try { link.BypassOnExit(boost).GetAwaiter().GetResult(); throw new Exception("Exit overwrote another editor"); } catch(IOException) { }
             try { link.NotifyBypass(); throw new Exception("Notified an unrelated profile"); } catch(IOException) { }
             try { link.Apply(off); throw new Exception("Ignored external edit to a cached bypass"); } catch(IOException) { }
             Assert(File.ReadAllText(profile)=="# external","Never replace other profiles");

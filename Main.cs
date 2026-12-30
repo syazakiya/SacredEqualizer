@@ -18,8 +18,8 @@ using static SacredEqualizer.Lang;
 
 [assembly: AssemblyTitle("Sacred Equalizer")]
 [assembly: AssemblyProduct("Sacred Equalizer")]
-[assembly: AssemblyVersion("2.1.6.0")]
-[assembly: AssemblyFileVersion("2.1.6.0")]
+[assembly: AssemblyVersion("2.1.7.0")]
+[assembly: AssemblyFileVersion("2.1.7.0")]
 
 namespace SacredEqualizer;
 
@@ -99,6 +99,9 @@ internal sealed class Studio : Window
     readonly TextBlock updateStatus,updateTitle;
     readonly Border updateBanner;
     readonly CancellationTokenSource lifetime=new();
+    readonly LoadingWave loading=new();
+    CancellationTokenSource foregroundUpdate;
+    bool restarting;
     bool startingCheck,checking,downloading;
     Version availableVersion;
     readonly TextBlock[] checks=new TextBlock[Mix.Names.Length];
@@ -346,6 +349,11 @@ internal sealed class Studio : Window
         allowVolume.Visibility=Visibility.Collapsed;
         Btn(drawer,"О приложении  ›",24,581,322,()=>ShowDrawer(true,showAbout:true),Clear,Muted);
         PreviewKeyDown+=(_,e)=>{
+            if(loading.Active) {
+                if(e.Key==Key.Escape && !restarting) { foregroundUpdate?.Cancel(); EndLoading(); }
+                if(e.Key!=Key.System) e.Handled=true;
+                return;
+            }
             if(connectingMaster) { e.Handled=true; return; }
             if(prompt!=null) {
                 if(e.Key==Key.Escape) { cancelPrompt(); e.Handled=true; }
@@ -357,7 +365,7 @@ internal sealed class Studio : Window
             else if(!open && e.Key==Key.O && Keyboard.Modifiers==ModifierKeys.Control) { Pick(); e.Handled=true; }
         };
         AllowDrop=true;
-        Drop+=(_,e)=>{ if(!connectingMaster && !open && prompt==null && e.Data.GetData(DataFormats.FileDrop) is string[] paths) Queue(paths); };
+        Drop+=(_,e)=>{ if(!loading.Active && !connectingMaster && !open && prompt==null && e.Data.GetData(DataFormats.FileDrop) is string[] paths) Queue(paths); };
         player.Ended+=error=>Dispatcher.BeginInvoke(new Action(()=>{
             if(closed || player.Playing || !player.Loaded) return;
             if(error!=null) Error(error);
@@ -365,7 +373,7 @@ internal sealed class Studio : Window
             else player.Seek(0);
             Transport();
         }));
-        clock.Tick+=(_,_)=>{ Transport(); if(!reading && DateTime.UtcNow>=nextScan) ScanMedia(); };
+        clock.Tick+=(_,_)=>{ if(loading.Active) return; Transport(); if(!reading && DateTime.UtcNow>=nextScan) ScanMedia(); };
         save.Tick+=(_,_)=>Save(); apply.Tick+=(_,_)=>ApplySystem();
         if(!preview) {
             try { settings.Load(); } catch(Exception ex) { Loaded+=(_,_)=>Error(ex); }
@@ -373,21 +381,27 @@ internal sealed class Studio : Window
                 linked=LinkedProfile.Detect();
                 if(linked!=null) {
                     settings.Current=linked.InitialMix();
-                    if(linked.Current.SystemDrive && !MasterModule.Available())
+                    if(linked.Current.SystemDrive && !(linked.Current.LegacyDrive?MasterModule.LegacyAvailable():MasterModule.Available()))
                         Loaded+=(_,_)=>Error(new IOException(T("Модуль Sacred Master недоступен. Сбросьте усиление на 0 дБ и подключите модуль заново.")));
                 }
             } catch(Exception ex) { Loaded+=(_,_)=>Error(ex); }
-            Loaded+=(_,_)=>{
+            Loaded+=async (_,_)=>{
                 tray??=new Tray(RequestRestore,()=>Dispatcher.BeginInvoke(new Action(Close)));
                 if(linked?.NeedsCorrection==true) {
                     // Do not show corrected controls as active until the old profile is fixed.
-                    Notice("Слишком высокое усиление","Старый системный профиль может вызвать перегрузку. Поставьте музыку на паузу и убавьте громкость. Применить ограничение усиления? При отмене плеер закроется, а старый профиль останется активным.",()=>{
+                    Notice("Слишком высокое усиление","Поставьте музыку на паузу и убавьте громкость. Ограничить усиление старого профиля? При отмене плеер отключит обработку и закроется.",()=>{
                         try { linked.Apply(Mix); RenderMix(); ScheduleSave(); StartServices(); }
                         catch(Exception ex) { MessageBox.Show(this,ex.Message,"Sacred Equalizer"); Close(); }
                     },Close,"Ограничить усиление");
                     return;
                 }
+                bool intro=prompt==null && SystemParameters.ClientAreaAnimation;
+                if(intro) BeginLoading();
                 StartServices();
+                if(intro) {
+                    await Task.Delay(820);
+                    if(!closed && foregroundUpdate==null && !restarting) EndLoading();
+                }
             };
             StateChanged+=(_,_)=>SyncVisibility();
             Closing+=async (_,e)=>{
@@ -396,16 +410,25 @@ internal sealed class Studio : Window
                 if(closed) return;
                 closed=true; apply.Stop(); clock.Stop(); feedback.Stop(); analyzer.Listen(false);
                 meter?.Dispose(); meter=null;
+                foregroundUpdate?.Cancel();
                 var pendingMix=changed?Mix:null;
+                var bypass=linked!=null && !restarting;
                 var data=save.IsEnabled?settings.Snapshot():null;
                 save.Stop(); page.IsEnabled=false;
                 await Task.Yield();
                 try {
                     try { await write; }
-                    catch(Exception) when(pendingMix!=null) { /* Still commit the latest edit on exit. */ }
-                    if(pendingMix!=null) await WriteProfile(pendingMix);
-                    if(data!=null) await Task.Run(()=>settings.Save(data));
-                } catch(Exception ex) { System.Diagnostics.Trace.WriteLine(ex.Message); }
+                    catch(Exception) when(pendingMix!=null || bypass) { /* Still commit the latest edit on exit. */ }
+                    if(bypass) await linked.BypassOnExit(Mix);
+                    else if(pendingMix!=null) await WriteProfile(pendingMix);
+                } catch(Exception ex) {
+                    if(bypass) MessageBox.Show(ex.Message,Title,MessageBoxButton.OK,MessageBoxImage.Warning);
+                    else System.Diagnostics.Trace.WriteLine(ex.Message);
+                }
+                if(data!=null) {
+                    try { await Task.Run(()=>settings.Save(data)); }
+                    catch(Exception ex) { MessageBox.Show(ex.Message,Title,MessageBoxButton.OK,MessageBoxImage.Warning); }
+                }
                 finishing=true; Close();
             };
             Closed+=(_,_)=>{ lifetime.Cancel(); lifetime.Dispose(); player.Dispose(); tray?.Dispose(); };
@@ -414,6 +437,8 @@ internal sealed class Studio : Window
         if(!settings.Live) analyzer.SetLive(false);
         ApplyLanguage();
         StyleControls();
+        Place(page,loading,0,0,page.Width,page.Height);
+        Closed+=(_,_)=>loading.Stop();
     }
     static void SetTip(Button button,string text)
     {
@@ -485,12 +510,13 @@ internal sealed class Studio : Window
             ApplySystem();
         }
         SyncVisibility();
-        if(!startingCheck) { startingCheck=true; CheckUpdates(); }
+        if(!startingCheck) { startingCheck=true; CheckUpdates(true); }
     }
     void SyncVisibility()
     {
         if(closed || linked?.NeedsCorrection==true) return;
         suspended=WindowState==WindowState.Minimized;
+        if(loading.Active) loading.Animate(!suspended);
         analyzer.Listen(!suspended);
         if(suspended) {
             clock.Stop();
@@ -506,6 +532,34 @@ internal sealed class Studio : Window
             System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Updates.Repository) { UseShellExecute=true });
         } catch(Exception ex) { Error(ex); }
     }
+    internal void BeginLoading()
+    {
+        analyzer.FreezeFrame(true);
+        loading.Show(T("Загрузка…"));
+    }
+    internal void EndLoading()
+    {
+        loading.Stop();
+        analyzer.FreezeFrame(false);
+    }
+    internal async Task<TResult> WithLoading<TResult>(Func<CancellationToken,Task<TResult>> work)
+    {
+        using var cancel=CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+        foregroundUpdate=cancel;
+        BeginLoading();
+        try {
+            var duration=Task.Delay(SystemParameters.ClientAreaAnimation?540:0,cancel.Token);
+            var result=await Task.Run(()=>work(cancel.Token),cancel.Token);
+            await duration;
+            cancel.Token.ThrowIfCancellationRequested();
+            return result;
+        } catch(OperationCanceledException) when(cancel.IsCancellationRequested) {
+            return default;
+        } finally {
+            foregroundUpdate=null;
+            EndLoading();
+        }
+    }
     async void DownloadUpdate()
     {
         if(closed || checking || downloading || availableVersion==null || preview) return;
@@ -514,11 +568,14 @@ internal sealed class Studio : Window
         bannerButton.IsEnabled=releaseButton.IsEnabled=checkButton.IsEnabled=false;
         bannerButton.Content=releaseButton.Content=T("Загрузка…");
         try {
-            var data=await Updates.Download(target,lifetime.Token);
-            if(closed || prompt!=null) return;
-            Notice("Обновление готово",F("Версия {0} проверена. Перезапустить Sacred Equalizer для установки? Локальное воспроизведение остановится. Настройки и пресеты сохранятся.",target),()=>{
-                try { Updates.Restart(target,data); Close(); }
-                catch(Exception ex) { Error(ex); }
+            var data=await WithLoading(token=>Updates.Download(target,token));
+            if(data==null || closed || prompt!=null) return;
+            Notice("Обновление готово",F("Версия {0} проверена. Перезапустить Sacred Equalizer для установки? Локальное воспроизведение остановится. Настройки и пресеты сохранятся.",target),async ()=>{
+                BeginLoading();
+                await Dispatcher.Yield(DispatcherPriority.Background);
+                if(closed) return;
+                try { Updates.Restart(target,data); restarting=true; Close(); }
+                catch(Exception ex) { EndLoading(); Error(ex); }
             },acceptLabel:"Перезапустить");
         } catch(Exception ex) {
             if(!closed && prompt==null) Notice("Не удалось обновить",ex is InvalidDataException?ex.Message:"Загрузка не удалась. Проверьте интернет и повторите попытку.");
@@ -528,15 +585,15 @@ internal sealed class Studio : Window
             bannerButton.IsEnabled=releaseButton.IsEnabled=checkButton.IsEnabled=true;
         }
     }
-    async void CheckUpdates()
+    async void CheckUpdates(bool background=false)
     {
         if(checking || downloading || closed) return;
         checking=true; checkButton.IsEnabled=false; checkButton.Content=T("Проверяю…");
         updateStatus.Text="";
         try {
             var token=lifetime.Token;
-            var latest=await Task.Run(()=>Updates.Latest(token),token);
-            if(!closed) ShowUpdateResult(latest);
+            var latest=background?await Task.Run(()=>Updates.Latest(token),token):await WithLoading(Updates.Latest);
+            if(!closed && latest!=null) ShowUpdateResult(latest);
         } catch(Exception) {
             if(!closed) updateStatus.Text=T(updateMessage="Не удалось проверить релизы на GitHub. Попробуйте позже.");
         } finally {
@@ -581,7 +638,7 @@ internal sealed class Studio : Window
             if(closed || suspended || player.Loaded || requested!=preferredSource) return;
             if(info?.Source!=requested) preferredSource=null;
             media=info;
-            Transport();
+            if(!loading.Active) Transport();
         } finally { reading=false; nextScan=requested==preferredSource?DateTime.UtcNow.AddMilliseconds(850):DateTime.MinValue; }
     }
     async void Send(int delta,double? seconds=null)
@@ -677,9 +734,9 @@ internal sealed class Studio : Window
         display.Content=T("Визуализатор: ")+T(!analyzer.Live?"график EQ":settings.Dots?"точки":"неон");
         int preamp=PlaybackLevel(Mix);
         masterMode.Visibility=linked!=null?Visibility.Visible:Visibility.Collapsed;
-        masterMode.Content=T(Mix.SystemDrive?"Усилитель Windows: вкл.":"Усилить весь звук  ›");
+        masterMode.Content=T(Mix.LegacyDrive?"Обновить усилитель  ›":!Mix.Enabled?"Обработка отключена":Mix.SystemDrive?"Усилитель Windows: вкл.":"Усилить весь звук  ›");
         masterMode.Foreground=Ink(Mix.SystemDrive?Accent:Light);
-        SetTip(masterMode,T(Mix.SystemDrive?"Отключить усилитель":"Подключить усилитель"));
+        SetTip(masterMode,T(Mix.LegacyDrive?"Обновить усилитель  ›":!Mix.Enabled?"Включить обработку":Mix.SystemDrive?"Отключить усилитель":"Подключить усилитель"));
         headroom.Text=Mix.Enabled && linked==null && Mix.Reserve>0?T("Компенсация: ")+Signed(-Mix.Reserve)+" "+T("дБ"):"";
         gain.Text=Mix.Enabled?T("Предусиление: ")+Signed(preamp)+" "+T("дБ"):T("Обработка отключена");
         bool warn=settings.VolumeWarnings && Mix.Enabled && Mix.Peak+preamp>0;
@@ -691,7 +748,7 @@ internal sealed class Studio : Window
     }
     void MarkPresets()
     {
-        bool saved=settings.Favorite!=null && Mix.SystemDrive==settings.Favorite.SystemDrive && Mix.Encode()==settings.Favorite.Encode();
+        bool saved=settings.Favorite!=null && Mix.SameProfile(settings.Favorite);
         void MarkRow(Button row,TextBlock check,bool selected) {
             row.Background=Ink(selected?"#25"+Accent.Substring(1):Tile);
             row.Foreground=Ink(selected?Accent:Light);
@@ -712,9 +769,10 @@ internal sealed class Studio : Window
         allowVolume.Visibility=Visibility.Collapsed;
         RenderMix();
     }
-    void Notice(string title,string body,Action accept=null,Action decline=null,string acceptLabel="Разрешить до выхода")
+    void Notice(string title,string body,Action accept=null,Action decline=null,string acceptLabel="Разрешить до выхода",Action disconnect=null)
     {
         if(closed) return;
+        if(loading.Active) EndLoading();
         cancelPrompt?.Invoke();
         Mouse.Capture(null);
         var previous=Keyboard.FocusedElement;
@@ -737,6 +795,10 @@ internal sealed class Studio : Window
         }
         cancelPrompt=()=>Finish(decline);
         Button cancel=null;
+        if(disconnect!=null) {
+            message.MaxHeight=64;
+            Btn(card,T("Отключить усилитель"),26,134,406,()=>Finish(disconnect),Clear,Muted,30);
+        }
         if(accept!=null) cancel=Btn(card,T("Отмена"),26,170,139,cancelPrompt,Tile,Light,38);
         var ok=Btn(card,T(accept==null?"Понятно":acceptLabel),176,170,256,()=>Finish(accept),Accent,Base,38);
         (cancel??ok).Focus();
@@ -765,10 +827,11 @@ internal sealed class Studio : Window
     void ToggleMaster()
     {
         if(closed || connectingMaster || linked==null) return;
-        if(Mix.SystemDrive) { Edit(m=>m.SetSystemDrive(false)); return; }
+        if(!Mix.Enabled && !Mix.LegacyDrive) { Edit(m=>m.Enabled=true); return; }
+        if(Mix.SystemDrive && !Mix.LegacyDrive) { Edit(m=>m.SetSystemDrive(false)); return; }
         Notice("Подключить усилитель",
-            "Поставьте звук на паузу и убавьте громкость. Windows запросит установку модуля Equalizer APO. Старт с 0 дБ. Усиление всех приложений сохранится после выхода.",
-            ConnectMaster,acceptLabel:"Подключить");
+            "Поставьте музыку на паузу и убавьте громкость. Windows запросит установку Sacred Master 2 для Equalizer APO. Усиление начнётся с 0 дБ.",
+            ConnectMaster,acceptLabel:"Подключить",disconnect:Mix.LegacyDrive?()=>Edit(m=>m.SetSystemDrive(false)):null);
     }
     async void ConnectMaster()
     {
@@ -783,7 +846,7 @@ internal sealed class Studio : Window
                 apply.Stop(); changed=false;
                 await (write=WriteProfile(Mix));
             }
-            if(closed || linked.Current.SystemDrive) return;
+            if(closed || (linked.Current.SystemDrive && !linked.Current.LegacyDrive)) return;
             bool ready=await MasterModule.EnsureInstalled();
             if(closed) return;
             if(!ready) throw new IOException(T("Не удалось установить Sacred Master. Проверьте папку Equalizer APO и разрешения Windows."));
@@ -832,7 +895,7 @@ internal sealed class Studio : Window
     {
         feedback.Stop();
         var original=settings.Favorite;
-        if(original!=null && (original.SystemDrive!=Mix.SystemDrive || original.Encode()!=Mix.Encode()) && !confirmReplacement) {
+        if(original!=null && !original.SameProfile(Mix) && !confirmReplacement) {
             confirmReplacement=true;
             savePreset.Content=T("Заменить?");
             savePreset.Foreground=Ink("#FFB077");

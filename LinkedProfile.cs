@@ -3,6 +3,7 @@ using System.IO;
 using System.Linq;
 using System.Globalization;
 using System.Text;
+using System.Threading.Tasks;
 using Microsoft.Win32;
 
 namespace SacredEqualizer;
@@ -13,7 +14,7 @@ internal sealed class LinkedProfile
 {
     const string Header="# Sacred Equalizer: managed profile\r\n# Sacred Equalizer\r\n";
     const string State="# Controls: ";
-    const string DriveMarker="# Sacred Master 1";
+    const string DriveMarker="# Sacred Master 2", LegacyMarker="# Sacred Master 1";
     readonly Func<bool> moduleAvailable;
     readonly string path,config;
     string last;
@@ -22,7 +23,7 @@ internal sealed class LinkedProfile
     // Don't silently apply the hidden remainder when a local track is opened.
     public Mix InitialMix() {
         var initial=Current.Copy();
-        if(!initial.SystemDrive) initial.Master=initial.Enabled?initial.SystemMaster:0;
+        if(!initial.SystemDrive) initial.Master=initial.SystemMaster;
         return initial;
     }
     public bool NeedsCorrection {get; private set;}
@@ -57,7 +58,8 @@ internal sealed class LinkedProfile
         string saved=state==null ? File.ReadLines(legacy).FirstOrDefault() : state.Substring(State.Length).Trim();
         if(saved==null) throw new InvalidDataException("Нет сохранённых настроек системного профиля.");
         var mix=Mix.Decode(saved,preserveLegacyMaster:true);
-        mix.SystemDrive=last.StartsWith(Header+DriveMarker+"\r\n",StringComparison.Ordinal);
+        mix.LegacyDrive=last.StartsWith(Header+LegacyMarker+"\r\n",StringComparison.Ordinal);
+        mix.SystemDrive=mix.LegacyDrive || last.StartsWith(Header+DriveMarker+"\r\n",StringComparison.Ordinal);
         bool Matches(Mix m) {
             m.LegacyBass=false;
             if(last==Format(m,state!=null)) return true;
@@ -82,7 +84,7 @@ internal sealed class LinkedProfile
     static string Render(Mix m,bool includeState,int preamp)
     {
         var text=new StringBuilder(Header);
-        if(m.SystemDrive) text.AppendLine(DriveMarker);
+        if(m.SystemDrive) text.AppendLine(m.LegacyDrive?LegacyMarker:DriveMarker);
         if(!m.Enabled) text.AppendLine("# Bypass");
         else {
             text.AppendLine("Device: all").AppendLine("Stage: post-mix").AppendLine("Channel: all");
@@ -93,7 +95,7 @@ internal sealed class LinkedProfile
             }
             if(m.SystemDrive && m.Master>0) {
                 string drive=(Math.Min(Mix.MaxMaster,m.Master)/(double)Mix.MaxMaster).ToString("0.########",CultureInfo.InvariantCulture);
-                text.AppendLine("VSTPlugin: Library "+MasterModule.Name+" Drive "+drive);
+                text.AppendLine("VSTPlugin: Library "+(m.LegacyDrive?MasterModule.LegacyName:MasterModule.Name)+" Drive "+drive);
             }
         }
         if(includeState) text.AppendLine(State+m.Encode());
@@ -116,9 +118,17 @@ internal sealed class LinkedProfile
             return true;
         });
     }
+    internal async Task BypassOnExit(Mix latest)
+    {
+        var off=latest.Copy();
+        off.Enabled=false;
+        await Task.Run(()=>Apply(off)).ConfigureAwait(false);
+        await Task.Delay(120).ConfigureAwait(false);
+        await Task.Run(NotifyBypass).ConfigureAwait(false);
+    }
     public void Apply(Mix mix)
     {
-        if(mix.SystemDrive && mix.Enabled && mix.Master>0 && !moduleAvailable())
+        if(mix.SystemDrive && mix.Enabled && mix.Master>0 && !(mix.LegacyDrive?MasterModule.LegacyAvailable():moduleAvailable()))
             throw new IOException(Lang.T("Модуль Sacred Master недоступен. Сбросьте усиление на 0 дБ и подключите модуль заново."));
         string text=Format(mix);
         if(text!=last) ProfileFiles.Replace(path,Encoding.ASCII.GetBytes(text),()=>Verify(last));

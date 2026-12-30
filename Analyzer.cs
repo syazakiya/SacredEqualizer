@@ -20,7 +20,13 @@ internal sealed class Analyzer : FrameworkElement
     readonly Brush[] fills=new Brush[10];
     public Func<float[]> Source;
     Mix mix;
-    bool available, active, requested;
+    bool available, active, requested, frozen;
+    internal void FreezeFrame(bool value)
+    {
+        frozen=value;
+        if(frozen) timer.Stop();
+        else if(requested && Live) timer.Start();
+    }
     internal bool Dots=>dots;
     public bool Live {get; private set;}=true;
     public static string Tint(int i)=>Accent==Themes[0]?Tints[i]:Accent;
@@ -83,7 +89,7 @@ internal sealed class Analyzer : FrameworkElement
         requested=enabled;
         if(enabled && Live)
         {
-            timer.Start();
+            if(!frozen) timer.Start();
         }
         else
         {

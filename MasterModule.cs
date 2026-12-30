@@ -12,7 +12,8 @@ namespace SacredEqualizer;
 // profile is supplied by its caller. Configuration stays in the unelevated UI.
 internal static class MasterModule
 {
-    internal const string Name="SacredMaster1.dll";
+    internal const string Name="SacredMaster2.dll", LegacyName="SacredMaster1.dll";
+    const string LegacyDigest="C6CCEC4E5DB78FE6579300A630039782D4A5277BE327DEC5BF916AF845D06B31";
     internal const string InstallArgument="--install-master-module";
     static readonly Lazy<byte[]> Payload=new(()=>{
         using var input=typeof(MasterModule).Assembly.GetManifestResourceStream(Name);
@@ -42,6 +43,19 @@ internal static class MasterModule
     {
         try { return Matches(Destination()); }
         catch(IOException) { return false; }
+        catch(UnauthorizedAccessException) { return false; }
+    }
+    internal static bool LegacyAvailable()
+    {
+        try {
+            var path=Destination();
+            if(path==null) return false;
+            var legacy=Path.Combine(Path.GetDirectoryName(path),LegacyName);
+            if(!File.Exists(legacy) || (File.GetAttributes(legacy)&FileAttributes.ReparsePoint)!=0) return false;
+            using var hash=System.Security.Cryptography.SHA256.Create();
+            using var stream=File.OpenRead(legacy);
+            return BitConverter.ToString(hash.ComputeHash(stream)).Replace("-","")==LegacyDigest;
+        } catch(IOException) { return false; }
         catch(UnauthorizedAccessException) { return false; }
     }
     internal static int Install()

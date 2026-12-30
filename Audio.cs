@@ -23,11 +23,12 @@ internal sealed class Mix
     // Only an explicitly opted-in APO profile can enable the system effect.
     // Never infer it from saved controls or a preset, even at +48 dB.
     public bool SystemDrive;
+    internal bool LegacyDrive;
     public int[] Bands = new int[10];
     public bool Enabled = true;
     public bool Auto = true;
 
-    public Mix Copy() => new Mix { Bass = Bass, LegacyBass=LegacyBass, Bands = (int[])Bands.Clone(), Master = Master, SystemDrive=SystemDrive, Enabled = Enabled, Auto = Auto };
+    public Mix Copy() => new Mix { Bass = Bass, LegacyBass=LegacyBass, Bands = (int[])Bands.Clone(), Master = Master, SystemDrive=SystemDrive, LegacyDrive=LegacyDrive, Enabled = Enabled, Auto = Auto };
     public void Tone(int index)
     {
         Bass = Tones[index][0];
@@ -70,12 +71,13 @@ internal sealed class Mix
     public int SystemMaster => SystemDrive?Master:SystemPreamp-FlatPreamp;
     public int SystemLevel => SystemPreamp+(SystemDrive?Master:0);
     public int LocalBoost => Math.Max(0,Master-SystemMaster);
-    public void SetSystemDrive(bool on) { SystemDrive=on; Master=0; }
+    public void SetSystemDrive(bool on) { SystemDrive=on; LegacyDrive=false; Master=0; }
+    public bool SameProfile(Mix other)=>SystemDrive==other.SystemDrive && LegacyDrive==other.LegacyDrive && Encode()==other.Encode();
     public void RestoreFavorite(Mix favorite)
     {
         Bass=favorite.Bass;
         LegacyBass=false;
-        Master=SystemDrive==favorite.SystemDrive?favorite.Master:0;
+        Master=SystemDrive==favorite.SystemDrive && LegacyDrive==favorite.LegacyDrive?favorite.Master:0;
         Auto=favorite.Auto;
         Enabled=favorite.Enabled;
         Bands=(int[])favorite.Bands.Clone();
@@ -121,12 +123,15 @@ internal sealed class Settings
                 Dots=options.Length>3 && options[3]=="1";
                 VolumeWarnings=options.Length<5 || options[4]!="0";
                 Locale=options.Length>5 && Lang.Codes.Contains(options[5]) ? options[5] : "en";
-                if(Favorite!=null) Favorite.SystemDrive=options.Length>6 && options[6]=="system";
+                if(Favorite!=null && options.Length>6) {
+                    Favorite.SystemDrive=options[6] is "system" or "system2";
+                    Favorite.LegacyDrive=options[6]=="system";
+                }
             }
         }
     }
     public string Snapshot() => $"{Current.Encode()}\r\n{Favorite?.Encode()}\r\n{Theme},{Speed},{(Live?1:0)},{(Dots?1:0)},{(VolumeWarnings?1:0)},{Locale}"+
-        (Favorite?.SystemDrive==true?",system":"");
+        (Favorite?.SystemDrive==true?(Favorite.LegacyDrive?",system":",system2"):"");
     public void Save(string data)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path));
