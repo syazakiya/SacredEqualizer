@@ -19,6 +19,10 @@
   <ItemGroup>
     <Reference Include="System" />
     <Reference Include="System.Core" />
+    <Reference Include="System.Windows.Forms" />
+    <Reference Include="System.Drawing" />
+    <Reference Include="System.Net.Http" />
+    <Reference Include="System.Runtime.Serialization" />
     <Reference Include="System.Xml" />
     <Reference Include="System.Xaml" />
     <Reference Include="WindowsBase" />
@@ -36,6 +40,10 @@
       <Private>false</Private>
     </Reference>
     <Compile Include="*.cs" />
+    <Resource Include="Onest-Regular.ttf;Onest-SemiBold.ttf;Onest-OFL.txt" />
+    <EmbeddedResource Include="UiText.tsv;Messages.tsv">
+      <LogicalName>%(Filename)%(Extension)</LogicalName>
+    </EmbeddedResource>
     <Reference Include="NAudio">
       <HintPath>bin\lib\net35\NAudio.dll</HintPath>
       <Private>false</Private>

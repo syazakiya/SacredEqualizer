@@ -1,0 +1,72 @@
+Sacred Equalizer	Sacred Equalizer	Sacred Equalizer	Sacred Equalizer	Sacred Equalizer	Sacred Equalizer
+Пресеты	Presets	Preajustes	Presets	Préréglages	Predefinições
+Настройки	Settings	Ajustes	Einstellungen	Paramètres	Configurações
+Свернуть в трей	Minimize to tray	Minimizar a la bandeja del sistema	In den Infobereich minimieren	Réduire dans la zone de notification	Minimizar para a bandeja do sistema
+Закрыть	Close	Cerrar	Schließen	Fermer	Fechar
+Обновить	Update	Actualizar	Aktualisieren	Mettre à jour	Atualizar
+Позже	Later	Más tarde	Später	Plus tard	Mais tarde
+Бас	Bass	Graves	Bass	Basses	Graves
+Общее усиление	Master gain	Ganancia general	Gesamtverstärkung	Gain global	Ganho geral
+31	31	31	31	31	31
+63	63	63	63	63	63
+125	125	125	125	125	125
+250	250	250	250	250	250
+500	500	500	500	500	500
+1 кГц	1 kHz	1 kHz	1 kHz	1 kHz	1 kHz
+2 кГц	2 kHz	2 kHz	2 kHz	2 kHz	2 kHz
+4 кГц	4 kHz	4 kHz	4 kHz	4 kHz	4 kHz
+8 кГц	8 kHz	8 kHz	8 kHz	8 kHz	8 kHz
+16 кГц	16 kHz	16 kHz	16 kHz	16 kHz	16 kHz
+Гц	Hz	Hz	Hz	Hz	Hz
+кГц	kHz	kHz	kHz	kHz	kHz
+дБ	dB	dB	dB	dB	dB
+Включить обработку	Enable audio processing	Activar el procesamiento de audio	Klangbearbeitung aktivieren	Activer le traitement audio	Ativar processamento de áudio
+Сбросить уровни	Reset levels	Restablecer niveles	Pegel zurücksetzen	Réinitialiser les niveaux	Redefinir níveis
+Предыдущий трек	Previous track	Pista anterior	Vorheriger Titel	Piste précédente	Faixa anterior
+Воспроизвести или приостановить	Play or pause	Reproducir o pausar	Wiedergabe oder Pause	Lecture ou pause	Reproduzir ou pausar
+Следующий трек	Next track	Pista siguiente	Nächster Titel	Piste suivante	Próxima faixa
+Включите музыку	Play some music	Pon música	Musik abspielen	Lancez la musique	Toque uma música
+Или выберите файл	Or choose a file	O elige un archivo	Oder Datei auswählen	Ou choisissez un fichier	Ou escolha um arquivo
+0:00 / 0:00	0:00 / 0:00	0:00 / 0:00	0:00 / 0:00	0:00 / 0:00	0:00 / 0:00
+К медиапанели	Media controls	Panel multimedia	Mediensteuerung	Panneau média	Painel de mídia
+Открыть музыку (Ctrl+O)	Open music (Ctrl+O)	Abrir música (Ctrl+O)	Musik öffnen (Strg+O)	Ouvrir de la musique (Ctrl+O)	Abrir música (Ctrl+O)
+О приложении	About	Acerca de	Info	À propos	Sobre
+Закрыть: {0}	Close: {0}	Cerrar: {0}	Schließen: {0}	Fermer : {0}	Fechar: {0}
+Версия {0}	Version {0}	Versión {0}	Version {0}	Version {0}	Versão {0}
+Проект на GitHub  ↗	Project on GitHub  ↗	Proyecto en GitHub  ↗	Projekt auf GitHub  ↗	Projet sur GitHub  ↗	Projeto no GitHub  ↗
+Проверить обновления	Check for updates	Buscar actualizaciones	Nach Updates suchen	Rechercher des mises à jour	Verificar atualizações
+Проверка при каждом запуске. Для установки понадобится перезапуск с вашего согласия.	Updates are checked at startup. Installation requires your approval to restart the app.	Se buscan actualizaciones al iniciar. Para instalarlas, la aplicación se reiniciará con tu permiso.	Bei jedem Start wird nach Updates gesucht. Für die Installation wird die App mit deiner Zustimmung neu gestartet.	Les mises à jour sont recherchées à chaque démarrage. Pour les installer, l’application redémarrera avec votre accord.	O app verifica se há atualizações ao iniciar. Para instalá-las, o app será reiniciado com sua permissão.
+←  В настройки	←  Back to settings	←  Volver a ajustes	←  Zu den Einstellungen	←  Retour aux paramètres	←  Voltar às configurações
+Готовые профили	Built-in presets	Preajustes incluidos	Integrierte Presets	Préréglages intégrés	Predefinições incluídas
+Стандарт	Standard	Estándar	Standard	Standard	Padrão
+Усиленный бас	Bass boost	Refuerzo de graves	Bassverstärkung	Basses renforcées	Graves reforçados
+Сильный бас	Extra bass	Graves potentes	Starker Bass	Basses puissantes	Graves potentes
+Удар	Punch	Pegada	Druck	Impact	Impacto
+Вокал	Vocals	Voces	Gesang	Voix	Vocais
+Электро	Electro	Electrónica	Elektro	Électro	Eletrônica
+✓	✓	✓	✓	✓	✓
+Личный профиль	Personal preset	Preajuste personal	Eigenes Preset	Préréglage personnel	Predefinição pessoal
+Мой звук	My sound	Mi sonido	Mein Klang	Mon son	Meu som
+Сохранить	Save	Guardar	Speichern	Enregistrer	Salvar
+Сохранить текущие уровни в «Мой звук»	Save current levels to “My sound”	Guardar los niveles actuales en «Mi sonido»	Aktuelle Pegel in „Mein Klang“ speichern	Enregistrer les niveaux actuels dans « Mon son »	Salvar os níveis atuais em “Meu som”
+Звук и отображение	Sound and display	Sonido y pantalla	Klang und Anzeige	Son et affichage	Som e exibição
+Переключить: неон, точки, график EQ	Switch views: neon, dots, EQ curve	Cambiar vista: neón, puntos, curva de EQ	Ansicht wechseln: Neon, Punkte, EQ-Kurve	Changer de vue : néon, points, courbe d’EQ	Alternar visualização: neon, pontos, curva de EQ
+Скорость крутилок	Knob speed	Velocidad de los mandos	Drehregler-Tempo	Vitesse des molettes	Velocidade dos controles
+Медленно	Slow	Lenta	Langsam	Lente	Lenta
+Средне	Medium	Media	Mittel	Moyenne	Média
+Быстро	Fast	Rápida	Schnell	Rapide	Rápida
+Shift + мышь для точной настройки.\nДвойной щелчок сбрасывает уровень.	Hold Shift and drag for fine adjustments.\nDouble-click to reset the level.	Mayús + arrastrar para un ajuste preciso.\nHaz doble clic para restablecer el nivel.	Umschalt + Ziehen für die Feinabstimmung.\nDoppelklick setzt den Pegel zurück.	Maj + glisser pour un réglage précis.\nDouble-cliquez pour réinitialiser le niveau.	Segure Shift e arraste para um ajuste fino.\nClique duas vezes para redefinir o nível.
+Основной цвет	Accent color	Color principal	Akzentfarbe	Couleur principale	Cor principal
+Бирюза	Turquoise	Turquesa	Türkis	Turquoise	Turquesa
+Голубой	Light blue	Azul claro	Hellblau	Bleu clair	Azul-claro
+Сиреневый	Lilac	Lila	Flieder	Lilas	Lilás
+Розовый	Pink	Rosa	Rosa	Rose	Rosa
+Персиковый	Peach	Melocotón	Pfirsich	Pêche	Pêssego
+Золотой	Gold	Dorado	Gold	Doré	Dourado
+Белый	White	Blanco	Weiß	Blanc	Branco
+Выбор сохранится после перезапуска. При отключении изменения громкости применяются сразу.	This setting persists after restart. With warnings off, volume changes take effect immediately.	La opción se conserva al reiniciar. Sin avisos, los cambios de volumen se aplican al instante.	Die Einstellung bleibt nach dem Neustart erhalten. Ohne Warnungen werden Lautstärkeänderungen sofort wirksam.	Ce choix est conservé après le redémarrage. Sans avertissements, les changements de volume sont immédiats.	A opção é mantida após reiniciar. Sem avisos, as mudanças de volume são aplicadas na hora.
+Разрешить усиление до выхода	Allow boost until exit	Permitir amplificación hasta salir	Verstärkung bis zum Beenden erlauben	Autoriser le gain jusqu’à la fermeture	Permitir amplificação até sair
+О приложении  ›	About  ›	Acerca de  ›	Info  ›	À propos  ›	Sobre  ›
+Язык	Language	Idioma	Sprache	Langue	Idioma
+Открыть	Open	Abrir	Öffnen	Ouvrir	Abrir
+Полностью выйти	Quit app	Salir de la aplicación	App beenden	Quitter l’application	Sair do aplicativo

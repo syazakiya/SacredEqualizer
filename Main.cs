@@ -14,11 +14,12 @@ using System.Windows.Shell;
 using System.Windows.Threading;
 using Microsoft.Win32;
 using static SacredEqualizer.Art;
+using static SacredEqualizer.Lang;
 
 [assembly: AssemblyTitle("Sacred Equalizer")]
 [assembly: AssemblyProduct("Sacred Equalizer")]
-[assembly: AssemblyVersion("2.1.2.0")]
-[assembly: AssemblyFileVersion("2.1.2.0")]
+[assembly: AssemblyVersion("2.1.3.0")]
+[assembly: AssemblyFileVersion("2.1.3.0")]
 
 namespace SacredEqualizer;
 
@@ -35,15 +36,23 @@ internal static class Program
         };
     }
     [STAThread]
-    static void Main()
+    static void Main(string[] args)
     {
         RegisterAudio();
+        if(args.Length==2 && args[0]=="--after-update" && int.TryParse(args[1],out int oldId)) {
+            try { using var old=System.Diagnostics.Process.GetProcessById(oldId); old.WaitForExit(8000); }
+            catch(ArgumentException) { }
+        }
+        using var wake=new EventWaitHandle(false,EventResetMode.AutoReset,@"Local\SacredEqualizer.Show",out bool owner);
+        if(!owner) { wake.Set(); return; }
         using var legacy=new Mutex(true,@"Local\SacredEqualizer.v1",out bool free);
-        if(!free) { MessageBox.Show("Закройте прежнюю версию Sacred Equalizer.","Sacred Equalizer"); return; }
+        if(!free) { MessageBox.Show(T("Закройте прежнюю версию Sacred Equalizer."),"Sacred Equalizer"); return; }
         using var single=new Mutex(true,@"Local\SacredEqualizer.Player",out bool first);
-        if(!first) { MessageBox.Show("Sacred Equalizer уже открыт.","Sacred Equalizer"); return; }
+        if(!first) { MessageBox.Show(T("Sacred Equalizer уже открыт."),"Sacred Equalizer"); return; }
         var app=new Application();
-        app.Run(new Studio());
+        var studio=new Studio();
+        var handler=ThreadPool.RegisterWaitForSingleObject(wake,(_,_)=>studio.RequestRestore(),null,Timeout.Infinite,false);
+        try { app.Run(studio); } finally { handler.Unregister(null); }
     }
 }
 
@@ -58,9 +67,11 @@ internal sealed class Studio : Window
     OutputMeter meter;
     LinkedProfile linked;
     readonly Mix passthrough=new() { Enabled=false };
-    readonly DispatcherTimer apply=new() { Interval=TimeSpan.FromMilliseconds(100) };
+    readonly DispatcherTimer apply=new() { Interval=TimeSpan.FromMilliseconds(165) };
     Task write=Task.CompletedTask;
     bool reading,closed,changed;
+    bool finishing,suspended;
+    Tray tray;
     DateTime nextScan;
     readonly Border cover;
     readonly TextBlock artist;
@@ -73,7 +84,18 @@ internal sealed class Studio : Window
     readonly Button[] colors=new Button[Themes.Length], speeds=new Button[3];
     readonly Canvas page=new() { Width=1080,Height=628,Background=Ink(Base),ClipToBounds=true };
     readonly Canvas surface=new(), drawer=new() { Background=Ink("#16181E") }, presets=new() { Background=Ink("#16181E") };
-    readonly Button presetButton;
+    readonly Button presetButton,checkButton,releaseButton,bannerButton;
+    readonly Canvas about=new() { Background=Ink("#16181E") };
+    readonly Canvas languages=new() { Background=Ink("#16181E") };
+    readonly Button languageButton;
+    readonly Button[] languageOptions=new Button[Lang.Codes.Length];
+    readonly System.Collections.Generic.List<Action> translations=new();
+    string updateMessage;
+    readonly TextBlock updateStatus,updateTitle;
+    readonly Border updateBanner;
+    readonly CancellationTokenSource lifetime=new();
+    bool startingCheck,checking,downloading;
+    Version availableVersion;
     readonly TextBlock[] checks=new TextBlock[Mix.Names.Length];
     readonly TextBlock savedCheck;
     Canvas activeDrawer;
@@ -147,7 +169,8 @@ internal sealed class Studio : Window
     {
         settings=store??new Settings();
         this.preview=preview;
-        Title="Sacred Equalizer 2.1.2"; FontFamily=new FontFamily("Segoe UI"); Background=page.Background;
+        Title="Sacred Equalizer "+Updates.Current; FontFamily=InterfaceFont; Background=page.Background;
+        System.Windows.Documents.TextElement.SetFontFamily(page,InterfaceFont);
         WindowStyle=WindowStyle.None; ResizeMode=ResizeMode.CanMinimize;
         WindowChrome.SetWindowChrome(this,new WindowChrome { CaptionHeight=0,ResizeBorderThickness=new Thickness(0),GlassFrameThickness=new Thickness(0),UseAeroCaptionButtons=false });
         WindowStartupLocation=WindowStartupLocation.CenterScreen;
@@ -160,12 +183,17 @@ internal sealed class Studio : Window
         bar.MouseLeftButtonDown+=(_,e)=>{ if(e.LeftButton==MouseButtonState.Pressed) DragMove(); };
         Place(surface,new Mark { IsHitTestVisible=false },21,13,22,22);
         Text(surface,"Sacred Equalizer",52,12,15,Light,true).IsHitTestVisible=false;
-        Text(surface,"2.1.2",177,15,11,Muted).IsHitTestVisible=false;
+        Text(surface,Updates.Current.ToString(),177,15,11,Muted).IsHitTestVisible=false;
         presetButton=Btn(surface,"Пресеты",818,9,110,()=>ShowDrawer(true,true),Tile,Light,30);
         AutomationProperties.SetName(presetButton,"Пресеты");
         gear=IconButton(surface,"\uE713","Настройки",938,4,()=>ShowDrawer(true));
-        IconButton(surface,"\uE921","Свернуть",991,4,()=>WindowState=WindowState.Minimized).FontSize=12;
+        IconButton(surface,"\uE921","Свернуть в трей",991,4,()=>WindowState=WindowState.Minimized).FontSize=12;
         IconButton(surface,"\uE8BB","Закрыть",1032,4,Close).FontSize=12;
+        var banner=new Canvas();
+        updateBanner=Place(surface,new Border { Background=Ink("#21232D"),CornerRadius=new CornerRadius(9),Child=banner,Visibility=Visibility.Collapsed },292,4,486,40);
+        updateTitle=Text(banner,"",15,10,13,Light,true);
+        bannerButton=Btn(banner,"Обновить",247,5,142,DownloadUpdate,Clear,Light,30);
+        Btn(banner,"Позже",397,5,82,()=>updateBanner.Visibility=Visibility.Collapsed,Clear,Muted,30);
 
         var face=new Canvas();
         dialPanel=Place(surface,new Border { Child=face,Background=Gradient("#181A1F","#101115",90),CornerRadius=new CornerRadius(14) },18,52,1044,236);
@@ -193,8 +221,8 @@ internal sealed class Studio : Window
         play=IconButton(surface,"\uE768","Воспроизвести или приостановить",68,565,Toggle,true);
         next=IconButton(surface,"\uE893","Следующий трек",114,565,()=>Skip(1));
         cover=Place(surface,new Border { Background=Ink(Tile),CornerRadius=new CornerRadius(6),Child=new Mark { Margin=new Thickness(9) } },174,559,50,50);
-        track=Text(surface,"Включите музыку",238,561,14,Light,true);
-        artist=Text(surface,"Или выберите файл",238,585,12,Muted);
+        track=Text(surface,"",238,561,14,Light,true);
+        artist=Text(surface,"",238,585,12,Muted);
         foreach(var line in new[]{track,artist}) { line.Width=291; line.TextTrimming=TextTrimming.CharacterEllipsis; }
         time=Text(surface,"0:00 / 0:00",540,561,12,Muted); time.Width=145;
         source=Btn(surface,"К медиапанели",861,555,135,()=>{ if(player.Loaded) { player.Dispose(); files=Array.Empty<string>(); Transport(); UpdateMeter(); } },Clear,Muted,28);
@@ -213,13 +241,35 @@ internal sealed class Studio : Window
 
         shade=Place(page,new Border { Background=Ink("#88000000"),Visibility=Visibility.Collapsed },0,0,page.Width,page.Height);
         shade.MouseLeftButtonDown+=(_,_)=>ShowDrawer(false);
-        foreach(var panelMenu in new[]{presets,drawer}) {
+        foreach(var panelMenu in new[]{languages,about,presets,drawer}) {
             Place(page,panelMenu,710,0,370,page.Height);
             panelMenu.Visibility=Visibility.Collapsed; panelMenu.RenderTransform=slide;
-            string title=panelMenu==presets?"Пресеты":"Настройки";
-            Text(panelMenu,title,24,23,21,Light,true);
-            IconButton(panelMenu,"\uE8BB","Закрыть: "+title,312,17,()=>ShowDrawer(false)).FontSize=13;
+            string title=panelMenu==languages?"Язык":panelMenu==about?"О приложении":panelMenu==presets?"Пресеты":"Настройки";
+            Text(panelMenu,title,24,23,21,Light,true).Width=280;
+            var close=IconButton(panelMenu,"\uE8BB","",312,17,()=>ShowDrawer(false));
+            close.FontSize=13;
+            translations.Add(()=>SetTip(close,F("Закрыть: {0}",T(title))));
         }
+        int[] order={1,0,2,3,4,5};
+        for(int row=0;row<order.Length;row++) {
+            int i=order[row];
+            languageOptions[i]=Btn(languages,Lang.Names[i],24,88+row*63,322,()=>SelectLanguage(Lang.Codes[i]),h:50);
+        }
+        Btn(languages,"←  В настройки",24,555,322,()=>ShowDrawer(true));
+        Place(about,new Mark(),24,100,62,62);
+        Text(about,"Sacred Equalizer",101,102,21,Light,true);
+        var versionText=Text(about,"",101,136,14,Muted);
+        translations.Add(()=>versionText.Text=F("Версия {0}",Updates.Current));
+        var github=Btn(about,"Проект на GitHub  ↗",24,194,322,OpenGitHub,Tile,Light,40);
+        github.ToolTip=Updates.Repository;
+        checkButton=Btn(about,"Проверить обновления",24,248,322,()=>CheckUpdates(),Accent,Base,42);
+        updateStatus=Text(about,"",24,307,13,Muted);
+        updateStatus.TextWrapping=TextWrapping.Wrap; updateStatus.Width=322;
+        releaseButton=Btn(about,"Обновить",24,365,322,DownloadUpdate);
+        releaseButton.Visibility=Visibility.Collapsed;
+        var updateHint=Text(about,"Проверка при каждом запуске. Для установки понадобится перезапуск с вашего согласия.",24,450,13,Muted);
+        updateHint.Width=322; updateHint.TextWrapping=TextWrapping.Wrap;
+        Btn(about,"←  В настройки",24,555,322,()=>ShowDrawer(true));
         activeDrawer=drawer;
         Text(presets,"Готовые профили",24,73,13,Muted,true);
         for(int i=0;i<tones.Length;i++) {
@@ -239,29 +289,31 @@ internal sealed class Studio : Window
         savedCheck=Text(presets,"✓",309,490,17,Accent,true);
         savedCheck.IsHitTestVisible=false;
         savePreset=Btn(presets,"Сохранить",24,539,322,Favorite,h:38);
-        Text(presets,"Сохранить текущие уровни в «Мой звук»",24,585,12,Muted);
+        var saveHint=Text(presets,"Сохранить текущие уровни в «Мой звук»",24,585,12,Muted);
+        saveHint.Width=322; saveHint.TextWrapping=TextWrapping.Wrap;
         savePreset.ToolTip="Сохранить текущие уровни в «Мой звук»";
         feedback.Tick+=(_,_)=>ClearFeedback();
         Closed+=(_,_)=>feedback.Stop();
-        Text(drawer,"Звук и отображение",24,124,14,Muted,true);
-        protect=Btn(drawer,"",24,155,322,()=>Edit(m=>m.Auto=!m.Auto));
-        display=Btn(drawer,"",24,199,322,()=>{
+        languageButton=Btn(drawer,"",24,111,322,()=>ShowDrawer(true,showLanguages:true));
+        Text(drawer,"Звук и отображение",24,155,14,Muted,true).Width=322;
+        protect=Btn(drawer,"",24,181,322,()=>Edit(m=>m.Auto=!m.Auto));
+        display=Btn(drawer,"",24,223,322,()=>{
             if(!settings.Live) { settings.Live=true; settings.Dots=false; }
             else if(!settings.Dots) settings.Dots=true;
             else settings.Live=false;
-            analyzer.SetLive(settings.Live); analyzer.SetDots(settings.Dots); UpdateMeter(); RenderMix(); ScheduleSave();
+            analyzer.SetLive(settings.Live); analyzer.SetDots(settings.Dots); UpdateMeter(); RenderMix(); if(!preview) Save();
         });
-        display.ToolTip="Переключить: неон, точки, график настроек";
-        gain=Text(drawer,"",24,79,12,Muted);
-        caption=Text(drawer,"",24,56,12,Muted);
-        Text(drawer,"Скорость регуляторов",24,262,13,Muted,true);
+        display.ToolTip="Переключить: неон, точки, график EQ";
+        gain=Text(drawer,"",24,79,12,Muted); gain.Width=322;
+        caption=Text(drawer,"",24,56,12,Muted); caption.Width=322;
+        Text(drawer,"Скорость крутилок",24,273,13,Muted,true).Width=322;
         string[] names={"Медленно","Средне","Быстро"};
         for(int i=0;i<3;i++) {
             int id=i;
-            speeds[i]=Btn(drawer,names[i],24+110*i,291,102,()=>{ settings.Speed=id; StyleControls(); ScheduleSave(); },h:32);
+            speeds[i]=Btn(drawer,names[i],24+110*i,298,102,()=>{ settings.Speed=id; StyleControls(); ScheduleSave(); },h:32);
         }
-        Text(drawer,"Shift + мышь для точной настройки.\nДвойной щелчок сбрасывает уровень.",24,337,12,Muted);
-        Text(drawer,"Основной цвет",24,398,13,Muted,true);
+        Text(drawer,"Shift + мышь для точной настройки.\nДвойной щелчок сбрасывает уровень.",24,337,12,Muted).Width=322;
+        Text(drawer,"Основной цвет",24,398,13,Muted,true).Width=322;
         string[] shades={"Бирюза","Голубой","Сиреневый","Розовый","Персиковый","Золотой","Белый"};
         for(int i=0;i<colors.Length;i++) {
             int id=i;
@@ -275,20 +327,21 @@ internal sealed class Studio : Window
             allowVolume.Visibility=Visibility.Collapsed;
         },Accent,Base,32);
         allowVolume.Visibility=Visibility.Collapsed;
+        Btn(drawer,"О приложении  ›",24,581,322,()=>ShowDrawer(true,showAbout:true),Clear,Muted);
         PreviewKeyDown+=(_,e)=>{
             if(prompt!=null) {
                 if(e.Key==Key.Escape) { cancelPrompt(); e.Handled=true; }
                 else if(e.Key==Key.O && Keyboard.Modifiers==ModifierKeys.Control) e.Handled=true;
                 return;
             }
-            if(e.Key==Key.Escape && open) { ShowDrawer(false); e.Handled=true; }
+            if(e.Key==Key.Escape && open) { ShowDrawer(activeDrawer==about || activeDrawer==languages); e.Handled=true; }
             else if(!open && e.Key==Key.Space) { Toggle(); e.Handled=true; }
             else if(!open && e.Key==Key.O && Keyboard.Modifiers==ModifierKeys.Control) { Pick(); e.Handled=true; }
         };
         AllowDrop=true;
         Drop+=(_,e)=>{ if(!open && prompt==null && e.Data.GetData(DataFormats.FileDrop) is string[] paths) Queue(paths); };
         player.Ended+=error=>Dispatcher.BeginInvoke(new Action(()=>{
-            if(!IsVisible || player.Playing) return;
+            if(closed || player.Playing || !player.Loaded) return;
             if(error!=null) Error(error);
             else if(index+1<files.Length) LoadTrack(index+1);
             else player.Seek(0);
@@ -302,17 +355,163 @@ internal sealed class Studio : Window
                 linked=LinkedProfile.Detect();
                 if(linked!=null) settings.Current=linked.Current;
             } catch(Exception ex) { Loaded+=(_,_)=>Error(ex); }
-            Loaded+=(_,_)=>{ analyzer.Listen(true); clock.Start(); ScanMedia(); UpdateMeter(); };
-            StateChanged+=(_,_)=>{ analyzer.Listen(WindowState!=WindowState.Minimized); UpdateMeter(); };
-            Closing+=(_,_)=>{
-                closed=true; apply.Stop();
-                try { write.GetAwaiter().GetResult(); if(changed) linked?.Apply(Mix); } catch(Exception ex) { Error(ex); }
-                if(save.IsEnabled) Save();
+            Loaded+=(_,_)=>{
+                tray??=new Tray(RequestRestore,()=>Dispatcher.BeginInvoke(new Action(Close)));
+                SyncVisibility();
+                if(!startingCheck) { startingCheck=true; CheckUpdates(); }
             };
-            Closed+=(_,_)=>{ clock.Stop(); analyzer.Listen(false); meter?.Dispose(); player.Dispose(); };
+            StateChanged+=(_,_)=>SyncVisibility();
+            Closing+=async (_,e)=>{
+                if(finishing) return;
+                e.Cancel=true;
+                if(closed) return;
+                closed=true; apply.Stop(); clock.Stop(); feedback.Stop(); analyzer.Listen(false);
+                meter?.Dispose(); meter=null;
+                var pendingMix=changed?Mix:null;
+                var data=save.IsEnabled?settings.Snapshot():null;
+                save.Stop(); page.IsEnabled=false;
+                await Task.Yield();
+                try {
+                    await write;
+                    await Task.Run(()=>{ if(pendingMix!=null) linked?.Apply(pendingMix); if(data!=null) settings.Save(data); });
+                } catch(Exception ex) { System.Diagnostics.Trace.WriteLine(ex.Message); }
+                finishing=true; Close();
+            };
+            Closed+=(_,_)=>{ lifetime.Cancel(); lifetime.Dispose(); player.Dispose(); tray?.Dispose(); };
         }
+        BindLabels(page);
         if(!settings.Live) analyzer.SetLive(false);
-        StyleControls(); Transport();
+        ApplyLanguage();
+        StyleControls();
+    }
+    static void SetTip(Button button,string text)
+    {
+        button.ToolTip=text; AutomationProperties.SetName(button,text);
+    }
+    // Bind only fixed controls, before any file names or Spotify metadata are displayed.
+    void BindLabels(UIElement node)
+    {
+        if(node is Panel panel) foreach(UIElement item in panel.Children) BindLabels(item);
+        else if(node is Border border && border.Child!=null) BindLabels(border.Child);
+        else if(node is TextBlock text && Lang.Has(text.Text)) {
+            string key=text.Text;
+            translations.Add(()=>text.Text=T(key));
+        } else if(node is Button b) {
+            if(b.Content is string key && Lang.Has(key)) translations.Add(()=>b.Content=T(key));
+            if(b.ToolTip is string tip && Lang.Has(tip)) translations.Add(()=>{
+                b.ToolTip=T(tip);
+                if(!string.IsNullOrEmpty(AutomationProperties.GetName(b))) AutomationProperties.SetName(b,T(tip));
+            });
+        }
+    }
+    void SelectLanguage(string code)
+    {
+        if(settings.Locale!=code) {
+            var old=settings.Locale;
+            settings.Locale=code;
+            if(!preview) {
+                try { settings.Save(settings.Snapshot()); save.Stop(); }
+                catch(Exception ex) { settings.Locale=old; Error(ex); return; }
+            }
+            ApplyLanguage();
+        }
+        ShowDrawer(true);
+    }
+    void ApplyLanguage()
+    {
+        Lang.Code=settings.Locale;
+        foreach(var translate in translations) translate();
+        AutomationProperties.SetName(presetButton,T("Пресеты"));
+        for(int i=0;i<languageOptions.Length;i++) {
+            bool current=Lang.Codes[i]==Lang.Code;
+            languageOptions[i].Content=Lang.Names[i]+(current?"   ✓":"");
+            Highlight(languageOptions[i],current);
+        }
+        languageButton.Content=T("Язык")+"    ·    "+Lang.Names[Array.IndexOf(Lang.Codes,Lang.Code)]+"  ›";
+        bass.Localize(); master.Localize(); foreach(var f in bands) f.Localize();
+        if(checking) checkButton.Content=T("Проверяю…");
+        if(downloading) bannerButton.Content=releaseButton.Content=T("Загрузка…");
+        if(availableVersion!=null) updateTitle.Text=F("Доступна версия {0}",availableVersion);
+        updateStatus.Text=updateMessage!=null?T(updateMessage):availableVersion!=null?updateTitle.Text:"";
+        RenderMix(); Transport();
+        foreach(var panel in new[]{surface,drawer,presets,about,languages}) panel.InvalidateMeasure();
+    }
+    internal void RequestRestore()
+    {
+        if(!Dispatcher.HasShutdownStarted) Dispatcher.BeginInvoke(new Action(()=>{
+            if(closed) return;
+            if(!IsVisible) Show();
+            if(WindowState==WindowState.Minimized) WindowState=WindowState.Normal;
+            Activate();
+        }));
+    }
+    void SyncVisibility()
+    {
+        if(closed) return;
+        suspended=WindowState==WindowState.Minimized;
+        analyzer.Listen(!suspended);
+        if(suspended) {
+            clock.Stop();
+            if(tray?.Ready==true && IsVisible) Hide();
+        } else {
+            clock.Start(); ScanMedia();
+        }
+        UpdateMeter();
+    }
+    void OpenGitHub()
+    {
+        try {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Updates.Repository) { UseShellExecute=true });
+        } catch(Exception ex) { Error(ex); }
+    }
+    async void DownloadUpdate()
+    {
+        if(closed || checking || downloading || availableVersion==null || preview) return;
+        var target=availableVersion;
+        downloading=true;
+        bannerButton.IsEnabled=releaseButton.IsEnabled=checkButton.IsEnabled=false;
+        bannerButton.Content=releaseButton.Content=T("Загрузка…");
+        try {
+            var data=await Updates.Download(target,lifetime.Token);
+            if(closed || prompt!=null) return;
+            Notice("Обновление готово",F("Версия {0} проверена. Перезапустить Sacred Equalizer для установки? Локальное воспроизведение остановится. Настройки и пресеты сохранятся.",target),()=>{
+                try { Updates.Restart(target,data); Close(); }
+                catch(Exception ex) { Error(ex); }
+            },acceptLabel:"Перезапустить");
+        } catch(Exception ex) {
+            if(!closed && prompt==null) Notice("Не удалось обновить",ex is InvalidDataException?ex.Message:"Загрузка не удалась. Проверьте интернет и повторите попытку.");
+        } finally {
+            downloading=false;
+            bannerButton.Content=releaseButton.Content=T("Обновить");
+            bannerButton.IsEnabled=releaseButton.IsEnabled=checkButton.IsEnabled=true;
+        }
+    }
+    async void CheckUpdates()
+    {
+        if(checking || downloading || closed) return;
+        checking=true; checkButton.IsEnabled=false; checkButton.Content=T("Проверяю…");
+        updateStatus.Text="";
+        try {
+            var token=lifetime.Token;
+            var latest=await Task.Run(()=>Updates.Latest(token),token);
+            if(!closed) ShowUpdateResult(latest);
+        } catch(Exception) {
+            if(!closed) updateStatus.Text=T(updateMessage="Не удалось проверить релизы на GitHub. Попробуйте позже.");
+        } finally {
+            checking=false; checkButton.IsEnabled=true; checkButton.Content=T("Проверить обновления");
+        }
+    }
+    internal void ShowUpdateResult(Version latest)
+    {
+        bool newer=latest>Updates.Current;
+        availableVersion=newer?latest:null;
+        releaseButton.Visibility=newer?Visibility.Visible:Visibility.Collapsed;
+        updateTitle.Text=F("Доступна версия {0}",latest);
+        updateMessage=newer?null:"Установлена актуальная версия.";
+        updateStatus.Text=newer?updateTitle.Text:T(updateMessage);
+        updateBanner.Visibility=newer && !(open && activeDrawer==about)?Visibility.Visible:Visibility.Collapsed;
+        if(updateBanner.IsVisible && !preview && SystemParameters.ClientAreaAnimation)
+            updateBanner.BeginAnimation(OpacityProperty,new DoubleAnimation(0,1,TimeSpan.FromMilliseconds(180)));
     }
     void UpdateMeter()
     {
@@ -321,11 +520,11 @@ internal sealed class Studio : Window
     }
     async void ScanMedia()
     {
-        if(reading || closed) return;
+        if(reading || closed || suspended || player.Loaded) return;
         reading=true;
         try {
             var info=await Task.Run(remote.Read);
-            if(closed) return;
+            if(closed || suspended || player.Loaded) return;
             media=info;
             Transport();
         } finally { reading=false; nextScan=DateTime.UtcNow.AddMilliseconds(850); }
@@ -337,19 +536,23 @@ internal sealed class Studio : Window
     }
     async void ApplySystem()
     {
-        if(!write.IsCompleted || closed) return;
+        if(!write.IsCompleted || closed || Mouse.Captured is Fader) return;
         apply.Stop(); changed=false;
         var snapshot=Mix;
         try { await (write=Task.Run(()=>linked.Apply(snapshot))); }
         catch(Exception ex) {
             if(closed) return;
-            apply.Stop(); changed=false; write=Task.CompletedTask;
-            settings.Current=linked.Current; RenderMix(); Error(ex);
+            write=Task.CompletedTask;
+            if(changed && ex.InnerException is IOException busy && ProfileFiles.Busy(busy)) return;
+            apply.Stop(); changed=false;
+            settings.Current=linked.Current; RenderMix(); ScheduleSave(); Error(ex);
         }
     }
     void StyleControls()
     {
         Accent=Themes[settings.Theme];
+        for(int i=0;i<languageOptions.Length;i++) Highlight(languageOptions[i],Lang.Codes[i]==Lang.Code);
+        checkButton.Background=Ink(Accent); updateTitle.Foreground=Ink(Accent);
         allowVolume.Background=Ink(Accent);
         for(int i=0;i<colors.Length;i++) colors[i].Content=i==settings.Theme?"✓":"";
         for(int i=0;i<3;i++) Highlight(speeds[i],i==settings.Speed);
@@ -361,9 +564,9 @@ internal sealed class Studio : Window
         analyzer.SetDots(settings.Dots); RenderMix();
     }
     internal FrameworkElement Preview=>page;
-    internal void ShowDrawer(bool show,bool showPresets=false)
+    internal void ShowDrawer(bool show,bool showPresets=false,bool showAbout=false,bool showLanguages=false)
     {
-        var target=showPresets?presets:drawer;
+        var target=showLanguages?languages:showAbout?about:showPresets?presets:drawer;
         if(open==show && (!show || target==activeDrawer)) return;
         ClearFeedback();
         open=show; surface.IsEnabled=!show;
@@ -371,6 +574,7 @@ internal sealed class Studio : Window
             activeDrawer.Visibility=Visibility.Collapsed;
             activeDrawer=target;
             shade.Visibility=activeDrawer.Visibility=Visibility.Visible;
+            if(target==about) updateBanner.Visibility=Visibility.Collapsed;
             activeDrawer.Children.OfType<Button>().First().Focus();
         } else (activeDrawer==presets?presetButton:gear).Focus();
         void Finish() { if(!open) shade.Visibility=activeDrawer.Visibility=Visibility.Collapsed; }
@@ -400,17 +604,16 @@ internal sealed class Studio : Window
         for(int i=0;i<bands.Length;i++) bands[i].SetLevel(Mix.Bands[i],animate);
         analyzer.Set(Mix); player.Apply(linked==null?Mix:passthrough);
         MarkPresets();
-        power.ToolTip=Mix.Enabled?"Выключить обработку":"Включить обработку";
-        AutomationProperties.SetName(power,(string)power.ToolTip);
+        SetTip(power,T(Mix.Enabled?"Выключить обработку":"Включить обработку"));
         power.Foreground=Ink(Mix.Enabled?Accent:Muted);
-        protect.Content="Автокомпенсация: "+(Mix.Auto?"вкл.":"выкл.");
-        display.Content="Анализатор: "+(!analyzer.Live?"график EQ":settings.Dots?"точки":"неон");
-        gain.Text=Mix.Enabled?"Предусиление: "+Signed(Mix.Preamp)+" дБ":"Обработка отключена";
+        protect.Content=T("Автокомпенсация: ")+T(Mix.Auto?"вкл.":"выкл.");
+        display.Content=T("Визуализатор: ")+T(!analyzer.Live?"график EQ":settings.Dots?"точки":"неон");
+        gain.Text=Mix.Enabled?T("Предусиление: ")+Signed(Mix.Preamp)+" "+T("дБ"):T("Обработка отключена");
         bool warn=settings.VolumeWarnings && Mix.Risk;
         string mode=linked!=null?"EQ Windows":"EQ плеера";
-        caption.Text=mode+" · "+(warn?"Высокое усиление":linked!=null?"профиль Equalizer APO":"только локальные файлы");
+        caption.Text=T(mode)+" · "+T(warn?"Высокое усиление":linked!=null?"профиль Equalizer APO":"только локальные файлы");
         caption.Foreground=Ink(warn?"#FFB077":Muted);
-        warningToggle.Content="Предупреждения о громкости: "+(settings.VolumeWarnings?"вкл.":"выкл.");
+        warningToggle.Content=T("Предупреждения о громкости: ")+T(settings.VolumeWarnings?"вкл.":"выкл.");
         warningToggle.Foreground=Ink(settings.VolumeWarnings?Accent:Muted);
     }
     void MarkPresets()
@@ -436,7 +639,7 @@ internal sealed class Studio : Window
         allowVolume.Visibility=Visibility.Collapsed;
         RenderMix();
     }
-    void Notice(string title,string body,Action accept=null,Action decline=null)
+    void Notice(string title,string body,Action accept=null,Action decline=null,string acceptLabel="Разрешить до выхода")
     {
         if(closed) return;
         cancelPrompt?.Invoke();
@@ -449,10 +652,10 @@ internal sealed class Studio : Window
         surface.IsEnabled=activeDrawer.IsEnabled=shade.IsEnabled=false;
         KeyboardNavigation.SetTabNavigation(card,KeyboardNavigationMode.Cycle);
         Place(card,new Mark(),25,24,27,27);
-        Text(card,title,65,22,20,Light,true);
-        var message=Text(card,body,26,69,14,"#CDD1DE");
+        Text(card,T(title),65,22,19,Light,true);
+        var message=Text(card,T(body),26,69,14,"#CDD1DE");
         message.Width=406; message.TextWrapping=TextWrapping.Wrap; message.LineHeight=21;
-        message.MaxHeight=89; message.TextTrimming=TextTrimming.CharacterEllipsis; message.ToolTip=body;
+        message.MaxHeight=89; message.TextTrimming=TextTrimming.CharacterEllipsis; message.ToolTip=message.Text;
         void Finish(Action callback) {
             page.Children.Remove(prompt); prompt=null; cancelPrompt=null;
             activeDrawer.IsEnabled=shade.IsEnabled=true; surface.IsEnabled=!open;
@@ -461,8 +664,8 @@ internal sealed class Studio : Window
         }
         cancelPrompt=()=>Finish(decline);
         Button cancel=null;
-        if(accept!=null) cancel=Btn(card,"Отмена",26,170,139,cancelPrompt,Tile,Light,38);
-        var ok=Btn(card,accept==null?"Понятно":"Разрешить до выхода",176,170,256,()=>Finish(accept),Accent,Base,38);
+        if(accept!=null) cancel=Btn(card,T("Отмена"),26,170,139,cancelPrompt,Tile,Light,38);
+        var ok=Btn(card,T(accept==null?"Понятно":acceptLabel),176,170,256,()=>Finish(accept),Accent,Base,38);
         (cancel??ok).Focus();
         if(!preview && SystemParameters.ClientAreaAnimation)
             prompt.BeginAnimation(OpacityProperty,new DoubleAnimation(0,1,TimeSpan.FromMilliseconds(135)));
@@ -489,7 +692,7 @@ internal sealed class Studio : Window
         bool lowering=next.Enabled && Mix.Enabled && next.Master<Mix.Master && jump<=0;
         WithVolumePermission(jump>=6 || (IsBoost(next) && !lowering),()=>{
             ClearFeedback(); settings.Current=next; RenderMix(animate);
-            if(linked!=null && !preview) { changed=true; apply.Start(); }
+            if(linked!=null && !preview) { changed=true; apply.Stop(); apply.Start(); }
             ScheduleSave();
         });
     }
@@ -509,7 +712,7 @@ internal sealed class Studio : Window
         var original=settings.Favorite;
         if(original!=null && original.Encode()!=Mix.Encode() && !confirmReplacement) {
             confirmReplacement=true;
-            savePreset.Content="Заменить?";
+            savePreset.Content=T("Заменить?");
             savePreset.Foreground=Ink("#FFB077");
             feedback.Start();
             return;
@@ -523,14 +726,14 @@ internal sealed class Studio : Window
         }
         save.Stop();
         MarkPresets();
-        savePreset.Content="Сохранено";
+        savePreset.Content=T("Сохранено");
         savePreset.Foreground=Ink(Accent);
         feedback.Start();
     }
     void ClearFeedback()
     {
         feedback.Stop(); confirmReplacement=false;
-        savePreset.Content="Сохранить"; savePreset.Foreground=Ink(Light);
+        savePreset.Content=T("Сохранить"); savePreset.Foreground=Ink(Light);
     }
     void Recall()
     {
@@ -538,10 +741,11 @@ internal sealed class Studio : Window
         if(f==null) { Notice("Мой звук","Настройте звук и нажмите «Сохранить»."); return; }
         Edit(m=>{ m.Bass=f.Bass;m.Master=f.Master;m.Auto=f.Auto;m.Enabled=f.Enabled;m.Bands=(int[])f.Bands.Clone(); },true);
     }
-    void Error(Exception ex) => Notice("Не удалось выполнить действие",ex.Message);
+    void Error(Exception ex) => Notice("Не удалось выполнить действие",ex is IOException io && ProfileFiles.Busy(io)
+        ? "Файл занят другой программой. Закройте её и повторите действие.":ex.Message);
     void Pick()
     {
-        var dialog=new OpenFileDialog { Title="Открыть музыку",Filter="Музыка|"+Formats,Multiselect=true };
+        var dialog=new OpenFileDialog { Title=T("Открыть музыку"),Filter=T("Музыка|")+Formats,Multiselect=true };
         if(dialog.ShowDialog(this)==true) Queue(dialog.FileNames);
     }
     void Queue(string[] paths)
@@ -557,7 +761,7 @@ internal sealed class Studio : Window
             player.Open(files[i],linked==null?Mix:passthrough);
             track.Text=(files.Length>1?$"{i+1}/{files.Length}    ":"")+Path.GetFileNameWithoutExtension(files[i]);
             player.Toggle();
-        } catch(Exception ex) { player.Dispose(); track.Text="Не удалось открыть трек"; Error(ex); }
+        } catch(Exception ex) { player.Dispose(); track.Text=T("Не удалось открыть трек"); Error(ex); }
         Transport(); UpdateMeter();
     }
     void Skip(int delta)
@@ -584,10 +788,10 @@ internal sealed class Studio : Window
     {
         bool ext=External;
         if(ext) {
-            track.Text=string.IsNullOrWhiteSpace(media.Title)?"Без названия":media.Title;
+            track.Text=string.IsNullOrWhiteSpace(media.Title)?T("Без названия"):media.Title;
             artist.Text=media.Artist;
-        } else if(player.Loaded) artist.Text="Локальный файл";
-        else { track.Text="Включите музыку"; artist.Text="Или выберите файл"; }
+        } else if(player.Loaded) artist.Text=T("Локальный файл");
+        else { track.Text=T("Включите музыку"); artist.Text=T("Или выберите файл"); }
         var art=ext?media.Cover:null;
         if(art!=null && (cover.Background as ImageBrush)?.ImageSource!=art) {
             cover.Child=null; cover.Background=new ImageBrush(art) { Stretch=Stretch.UniformToFill };

@@ -7,7 +7,7 @@ namespace SacredEqualizer;
 internal sealed class Mix
 {
     public static readonly int[] Hz = { 31, 63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000 };
-    public static readonly string[] Names = { "Ровно", "Сабвуфер", "Глубина", "Удар", "Вокал", "Электро" };
+    public static readonly string[] Names = { "Стандарт", "Усиленный бас", "Сильный бас", "Удар", "Вокал", "Электро" };
     // The first value is the bass dial. Presets never change master volume.
     private static readonly int[][] Tones = {
         new[] { 0,  0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
@@ -68,6 +68,7 @@ internal sealed class Settings
     public bool Live=true;
     public bool Dots;
     public bool VolumeWarnings=true;
+    public string Locale="en";
     public Settings(string file=null) {
         path=file??Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"SacredEqualizer","player.txt");
         Current.Tone(1);
@@ -75,7 +76,7 @@ internal sealed class Settings
     public void Load()
     {
         if (!File.Exists(path)) return;
-        var rows = File.ReadAllLines(path);
+        var rows = ProfileFiles.Retry(path,()=>File.ReadAllLines(path));
         Current = Mix.Decode(rows[0]);
         if (rows.Length > 1 && rows[1].Length>0) Favorite = Mix.Decode(rows[1]);
         if(rows.Length>2) {
@@ -86,15 +87,14 @@ internal sealed class Settings
                 Live=options[2]!="0";
                 Dots=options.Length>3 && options[3]=="1";
                 VolumeWarnings=options.Length<5 || options[4]!="0";
+                Locale=options.Length>5 && Lang.Codes.Contains(options[5]) ? options[5] : "en";
             }
         }
     }
-    public string Snapshot() => $"{Current.Encode()}\r\n{Favorite?.Encode()}\r\n{Theme},{Speed},{(Live?1:0)},{(Dots?1:0)},{(VolumeWarnings?1:0)}";
+    public string Snapshot() => $"{Current.Encode()}\r\n{Favorite?.Encode()}\r\n{Theme},{Speed},{(Live?1:0)},{(Dots?1:0)},{(VolumeWarnings?1:0)},{Locale}";
     public void Save(string data)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path));
-        File.WriteAllText(path + ".tmp", data);
-        if (File.Exists(path)) File.Replace(path + ".tmp", path, null);
-        else File.Move(path + ".tmp", path);
+        ProfileFiles.Replace(path,System.Text.Encoding.UTF8.GetBytes(data));
     }
 }

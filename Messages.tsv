@@ -1,0 +1,70 @@
+Закройте прежнюю версию Sacred Equalizer.	Close the previous version of Sacred Equalizer.	Cierra la versión anterior de Sacred Equalizer.	Schließe die ältere Version von Sacred Equalizer.	Fermez l’ancienne version de Sacred Equalizer.	Feche a versão anterior do Sacred Equalizer.
+Sacred Equalizer уже открыт.	Sacred Equalizer is already open.	Sacred Equalizer ya está abierto.	Sacred Equalizer ist bereits geöffnet.	Sacred Equalizer est déjà ouvert.	O Sacred Equalizer já está aberto.
+Загрузка…	Downloading…	Descargando…	Download läuft…	Téléchargement…	Baixando…
+Обновление готово	Update ready	Actualización lista	Update bereit	Mise à jour prête	Atualização pronta
+Версия {0} проверена. Перезапустить Sacred Equalizer для установки? Локальное воспроизведение остановится. Настройки и пресеты сохранятся.	Version {0} verified. Restart Sacred Equalizer to install it? Local playback will stop. Your settings and presets will be kept.	Versión {0} verificada. ¿Reiniciar Sacred Equalizer para instalarla? Se detendrá la reproducción local. Se conservarán tus ajustes y preajustes.	Version {0} geprüft. Sacred Equalizer zur Installation neu starten? Die lokale Wiedergabe stoppt. Einstellungen und Presets bleiben erhalten.	Version {0} vérifiée. Redémarrer Sacred Equalizer pour l’installer ? La lecture locale s’arrêtera. Vos réglages et préréglages seront conservés.	Versão {0} verificada. Reiniciar o Sacred Equalizer para instalar? A reprodução local vai parar. Seus ajustes e predefinições serão mantidos.
+Перезапустить	Restart	Reiniciar	Neu starten	Redémarrer	Reiniciar
+Не удалось обновить	Update failed	Error al actualizar	Update fehlgeschlagen	Échec de la mise à jour	Falha ao atualizar
+Загрузка не удалась. Проверьте интернет и повторите попытку.	Download failed. Check your internet connection and try again.	Error de descarga. Comprueba tu conexión a Internet y vuelve a intentarlo.	Download fehlgeschlagen. Prüfe deine Internetverbindung und versuche es erneut.	Échec du téléchargement. Vérifiez votre connexion Internet et réessayez.	Falha no download. Verifique sua conexão com a internet e tente de novo.
+Обновить	Update	Actualizar	Aktualisieren	Mettre à jour	Atualizar
+Проверяю…	Checking…	Buscando…	Suche läuft…	Recherche…	Verificando…
+Не удалось проверить релизы на GitHub. Попробуйте позже.	Couldn’t check releases on GitHub. Try again later.	No se pudieron consultar las versiones en GitHub. Inténtalo más tarde.	GitHub-Versionen konnten nicht abgerufen werden. Versuche es später erneut.	Impossible de consulter les versions sur GitHub. Réessayez plus tard.	Não foi possível consultar as versões no GitHub. Tente mais tarde.
+Проверить обновления	Check for updates	Buscar actualizaciones	Nach Updates suchen	Rechercher des mises à jour	Verificar atualizações
+Доступна версия {0}	Version {0} available	Versión {0} disponible	Version {0} verfügbar	Version {0} disponible	Versão {0} disponível
+Установлена актуальная версия.	You’re up to date.	Ya tienes la última versión.	Die aktuelle Version ist installiert.	Vous avez la dernière version.	Você já tem a versão mais recente.
+Выключить обработку	Disable audio processing	Desactivar el procesamiento de audio	Klangbearbeitung deaktivieren	Désactiver le traitement audio	Desativar processamento de áudio
+Включить обработку	Enable audio processing	Activar el procesamiento de audio	Klangbearbeitung aktivieren	Activer le traitement audio	Ativar processamento de áudio
+Автокомпенсация:	Auto gain:	Ganancia auto.:	Autom. Ausgleich:	Gain auto :	Ganho auto.:
+вкл.	on	sí	an	oui	sim
+выкл.	off	no	aus	non	não
+Визуализатор:	Visualizer:	Visualizador:	Anzeige:	Affichage :	Visualizador:
+график EQ	EQ curve	curva de EQ	EQ-Kurve	courbe EQ	curva de EQ
+точки	dots	puntos	Punkte	points	pontos
+неон	neon	neón	Neon	néon	neon
+Предусиление:	Preamp:	Preamplificación:	Vorverstärkung:	Préampli :	Pré-amplificação:
+Обработка отключена	Processing off	Procesamiento desactivado	Verarbeitung aus	Traitement désactivé	Processamento desligado
+EQ Windows	Windows EQ	EQ de Windows	Windows-EQ	EQ Windows	EQ do Windows
+EQ плеера	Player EQ	EQ del reproductor	Player-EQ	EQ du lecteur	EQ do player
+Высокое усиление	High gain	Ganancia alta	Hohe Verstärkung	Gain élevé	Ganho alto
+профиль Equalizer APO	Equalizer APO profile	perfil de Equalizer APO	Equalizer APO-Profil	profil Equalizer APO	perfil do Equalizer APO
+только локальные файлы	local files only	solo archivos locales	nur lokale Dateien	fichiers locaux uniquement	apenas arquivos locais
+Предупреждения о громкости:	Volume warnings:	Avisos de volumen:	Lautstärkewarnungen:	Alertes de volume :	Alertas de volume:
+Разрешить до выхода	Allow until exit	Permitir hasta salir	Bis zum Beenden erlauben	Autoriser jusqu’à la fermeture	Permitir até sair
+Отмена	Cancel	Cancelar	Abbrechen	Annuler	Cancelar
+Понятно	Got it	Entendido	Verstanden	Compris	Entendi
+Громкость может вырасти	Volume may increase	El volumen puede subir	Lautstärke kann steigen	Le volume peut augmenter	O volume pode aumentar
+Сначала убавьте громкость колонок или наушников. Усиление может резко поднять уровень звука.\n\nБольше не спрашивать до закрытия приложения?	Turn down your speakers or headphones first. Gain can cause a sudden jump in volume.\n\nSkip this warning until you close the app?	Primero baja el volumen de los altavoces o auriculares. La ganancia puede subirlo de golpe.\n\n¿Omitir este aviso hasta cerrar la aplicación?	Stelle Lautsprecher oder Kopfhörer leiser. Durch Verstärkung kann der Ton plötzlich laut werden.\n\nBis zum Beenden nicht mehr fragen?	Baissez le son des enceintes ou du casque. Le gain peut faire bondir le volume.\n\nMasquer cet avertissement jusqu’à la fermeture ?	Baixe o volume das caixas de som ou dos fones. O ganho pode elevar o volume de repente.\n\nOcultar este aviso até fechar o app?
+Заменить?	Replace?	¿Reemplazar?	Ersetzen?	Remplacer ?	Substituir?
+Сохранено	Saved	Guardado	Gespeichert	Enregistré	Salvo
+Сохранить	Save	Guardar	Speichern	Enregistrer	Salvar
+Мой звук	My sound	Mi sonido	Mein Klang	Mon son	Meu som
+Настройте звук и нажмите «Сохранить».	Adjust the sound and click “Save”.	Ajusta el sonido y pulsa «Guardar».	Passe den Klang an und klicke auf „Speichern“.	Réglez le son et cliquez sur « Enregistrer ».	Ajuste o som e clique em “Salvar”.
+Не удалось выполнить действие	Action failed	No se pudo completar la acción	Aktion fehlgeschlagen	Échec de l’action	Falha ao executar a ação
+Файл занят другой программой. Закройте её и повторите действие.	Another app is using the file. Close that app and try again.	Otra aplicación está usando el archivo. Ciérrala y vuelve a intentarlo.	Ein anderes Programm verwendet die Datei. Schließe es und versuche es erneut.	Une autre application utilise ce fichier. Fermez-la et réessayez.	Outro aplicativo está usando o arquivo. Feche-o e tente de novo.
+Открыть музыку	Open music	Abrir música	Musik öffnen	Ouvrir de la musique	Abrir música
+Музыка|	Music|	Música|	Musik|	Musique|	Música|
+Выберите музыку	Choose music	Elige música	Musik auswählen	Choisissez de la musique	Escolha uma música
+Выберите музыкальные файлы, например MP3, FLAC или WAV.	Choose audio files such as MP3, FLAC or WAV.	Elige archivos de audio, como MP3, FLAC o WAV.	Wähle Audiodateien wie MP3, FLAC oder WAV aus.	Choisissez des fichiers audio au format MP3, FLAC ou WAV, par exemple.	Escolha arquivos de áudio, como MP3, FLAC ou WAV.
+Не удалось открыть трек	Couldn’t open track	No se pudo abrir la pista	Titel konnte nicht geöffnet werden	Impossible d’ouvrir le morceau	Não foi possível abrir a faixa
+Без названия	Untitled	Sin título	Ohne Titel	Sans titre	Sem título
+Локальный файл	Local file	Archivo local	Lokale Datei	Fichier local	Arquivo local
+Включите музыку	Play some music	Pon música	Musik abspielen	Lancez la musique	Toque uma música
+Или выберите файл	Or choose a file	O elige un archivo	Oder Datei auswählen	Ou choisissez un fichier	Ou escolha um arquivo
+Нет опубликованной стабильной версии.	No stable version has been released.	No hay ninguna versión estable publicada.	Es wurde noch keine stabile Version veröffentlicht.	Aucune version stable n’a été publiée.	Nenhuma versão estável foi publicada.
+Не удалось распознать номер версии.	Couldn’t read the version number.	No se pudo leer el número de versión.	Die Versionsnummer konnte nicht gelesen werden.	Impossible de lire le numéro de version.	Não foi possível ler o número da versão.
+Контрольная сумма обновления не совпадает. Текущая версия сохранена.	The update checksum doesn’t match. Your current version was kept.	La suma de verificación de la actualización no coincide. Se conservó la versión actual.	Die Prüfsumme des Updates stimmt nicht überein. Die aktuelle Version bleibt erhalten.	La somme de contrôle de la mise à jour ne correspond pas. La version actuelle a été conservée.	A soma de verificação da atualização não confere. A versão atual foi mantida.
+Релиз изменился или временно недоступен. Проверьте обновления ещё раз.	The release changed or is temporarily unavailable. Check for updates again.	La versión cambió o no está disponible temporalmente. Vuelve a buscar actualizaciones.	Die Version wurde geändert oder ist vorübergehend nicht verfügbar. Suche erneut nach Updates.	La version a changé ou est temporairement indisponible. Vérifiez à nouveau les mises à jour.	A versão mudou ou está temporariamente indisponível. Busque atualizações de novo.
+Неизвестный адрес загрузки. Обновление отменено.	Unknown download URL. Update canceled.	Dirección de descarga desconocida. Actualización cancelada.	Unbekannte Download-Adresse. Update abgebrochen.	Adresse de téléchargement inconnue. Mise à jour annulée.	Endereço de download desconhecido. Atualização cancelada.
+Эта версия уже установлена.	This version is already installed.	Esta versión ya está instalada.	Diese Version ist bereits installiert.	Cette version est déjà installée.	Esta versão já está instalada.
+Не удалось запустить обновление.	Couldn’t start the update.	No se pudo iniciar la actualización.	Das Update konnte nicht gestartet werden.	Impossible de lancer la mise à jour.	Não foi possível iniciar a atualização.
+Файл не соответствует версии Sacred Equalizer.	The file doesn’t match the Sacred Equalizer version.	El archivo no corresponde a la versión de Sacred Equalizer.	Die Datei passt nicht zur Version von Sacred Equalizer.	Le fichier ne correspond pas à la version de Sacred Equalizer.	O arquivo não corresponde à versão do Sacred Equalizer.
+Нужен моно- или стереофайл с частотой от 8 до 192 кГц.	Choose a mono or stereo file with a sample rate of 8–192 kHz.	Elige un archivo mono o estéreo con una frecuencia de muestreo de 8 a 192 kHz.	Wähle eine Mono- oder Stereodatei mit einer Abtastrate von 8 bis 192 kHz.	Choisissez un fichier mono ou stéréo avec une fréquence d’échantillonnage de 8 à 192 kHz.	Escolha um arquivo mono ou estéreo com taxa de amostragem de 8 a 192 kHz.
+Аудиофайл не найден.	Audio file not found.	No se encontró el archivo de audio.	Audiodatei nicht gefunden.	Fichier audio introuvable.	Arquivo de áudio não encontrado.
+Не удалось прочитать длительность записи.	Couldn’t read the track duration.	No se pudo leer la duración de la pista.	Die Titeldauer konnte nicht ermittelt werden.	Impossible de lire la durée du morceau.	Não foi possível ler a duração da faixa.
+Файл «{0}» занят. Закройте программу, которая его использует, и повторите действие.	“{0}” is in use. Close the app using it and try again.	El archivo «{0}» está en uso. Cierra la aplicación que lo usa y vuelve a intentarlo.	Die Datei „{0}“ ist belegt. Schließe das Programm, das sie verwendet, und versuche es erneut.	Le fichier « {0} » est utilisé. Fermez l’application qui l’utilise et réessayez.	O arquivo “{0}” está em uso. Feche o aplicativo que o está usando e tente de novo.
+Неверные уровни в сохранённом профиле.	The saved profile contains invalid levels.	El perfil guardado contiene niveles no válidos.	Das gespeicherte Profil enthält ungültige Pegelwerte.	Le profil enregistré contient des niveaux incorrects.	O perfil salvo contém níveis inválidos.
+Нет сохранённых настроек системного профиля.	No settings have been saved for the system profile.	No hay ajustes guardados para el perfil del sistema.	Für das Systemprofil sind keine Einstellungen gespeichert.	Aucun réglage enregistré pour le profil système.	Não há configurações salvas para o perfil do sistema.
+Системный профиль изменён другой программой. Автоматическая запись отключена.	Another app changed the system profile. Autosave is off.	Otra aplicación cambió el perfil del sistema. Se desactivó el guardado automático.	Ein anderes Programm hat das Systemprofil geändert. Automatisches Speichern ist deaktiviert.	Une autre application a modifié le profil système. L’enregistrement automatique est désactivé.	Outro aplicativo alterou o perfil do sistema. O salvamento automático foi desativado.
+Системный профиль изменился. Перезапустите Sacred Equalizer для синхронизации.	The system profile changed. Restart Sacred Equalizer to sync it.	El perfil del sistema cambió. Reinicia Sacred Equalizer para sincronizarlo.	Das Systemprofil wurde geändert. Starte Sacred Equalizer neu, um es zu synchronisieren.	Le profil système a changé. Redémarrez Sacred Equalizer pour le synchroniser.	O perfil do sistema mudou. Reinicie o Sacred Equalizer para sincronizá-lo.
+ · тяните вверх или вниз, двойной щелчок — 0 дБ	 · drag up or down, double-click for 0 dB	 · arrastra arriba o abajo, doble clic para volver a 0 dB	 · nach oben oder unten ziehen, Doppelklick für 0 dB	 · faites glisser vers le haut ou le bas, double-clic pour revenir à 0 dB	 · arraste para cima ou para baixo, clique duas vezes para voltar a 0 dB
+ · Shift — точно	 · hold Shift for fine control	 · mantén Mayús para un ajuste fino	 · Umschalt für Feineinstellung halten	 · maintenez Maj pour un réglage fin	 · segure Shift para o ajuste fino

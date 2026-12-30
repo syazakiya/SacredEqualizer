@@ -24,6 +24,8 @@ internal static class Tests
             CultureInfo.CurrentCulture = new CultureInfo("ru-RU");
             Program.RegisterAudio();
             TestMigration();
+            TestFileLocks();
+            TestVersions();
             Assert(MediaRemote.Priority("Spotify.exe",true)>MediaRemote.Priority("WebView.exe",true),"Media priority");
             PlayerTests.Run();
             if(Environment.GetEnvironmentVariable("SACRED_TEST_OUTPUT")=="1") {
@@ -34,11 +36,13 @@ internal static class Tests
             SpectrumTests.Run();
             Console.WriteLine("FFT tests passed");
             var mix=new Mix();
+            Assert(Mix.Names.SequenceEqual(new[]{"Стандарт","Усиленный бас","Сильный бас","Удар","Вокал","Электро"}),"Preset order");
             Assert(mix.Peak==0 && mix.Preamp==0,"Flat");
             for(int i=0;i<Mix.Names.Length;i++)
             {
                 mix.Tone(i);
                 Assert(mix.Matches(i),"Preset");
+                if(i<3) Assert(mix.Bass==6*i && mix.Master==0,"Bass preset levels");
                 for(int b=0;b<=24;b++)
                 {
                     mix.Bass=b;
@@ -54,15 +58,25 @@ internal static class Tests
             Assert(mix.Risk && mix.GainAtBand(0)==24,"Bass boost");
             Console.WriteLine("EQ tests passed");
             var app = new Application();
+            foreach(var weight in new[]{FontWeights.Normal,FontWeights.SemiBold}) {
+                var typeface=new Typeface(Art.InterfaceFont,FontStyles.Normal,weight,FontStretches.Normal);
+                Assert(typeface.TryGetGlyphTypeface(out var font) && font.FontUri.Scheme=="pack" &&
+                    font.FamilyNames.Values.Any(name=>name.StartsWith("Onest")) && font.Weight==weight &&
+                    font.CharacterToGlyphMap.ContainsKey('Я'),"Embedded Onest "+weight);
+            }
+            Console.WriteLine("Onest Regular and SemiBold embedded with Cyrillic");
+            TestLanguages();
+            TestVisualizer();
+            TestDrag();
             TestSaveButton();
             TestVolumeCancel();
             TestWarningPreference();
             Icon();
-            var window=new Studio(true);
+            var window=new Studio(true,new Settings { Locale="ru" });
             Assert(Art.Accent==Art.Themes[Art.Pink],"Default pink accent");
             var view=(Canvas)window.Preview;
             var surface=view.Children.OfType<Canvas>().First();
-            var face=(Canvas)surface.Children.OfType<Border>().First(b=>b.Child is Canvas).Child;
+            var face=EqPanels(surface).First();
             var dials=face.Children.OfType<Fader>().ToArray();
             Assert(dials[0].Drag(0,50,false)==10 && dials[1].Drag(0,-37.5,false)==-10,"Normal drag");
             Assert(dials[0].Drag(0,36,true)==3 && dials[1].Drag(0,1000,false)==24,"Precision and clamping");
@@ -70,12 +84,12 @@ internal static class Tests
             var demo=new float[]{.32f,.64f,.82f,.74f,.46f,.42f,.55f,.7f,.92f,.79f,.6f,.47f,.37f,.42f,.56f,.54f,.69f,.38f,.22f,.34f,.43f,.52f,.77f,.7f,.47f,.26f,.52f,.44f,.37f,.45f,.64f,.69f,.78f,.51f,.45f,.73f,.61f,.36f,.32f,.4f};
             spectrum.Source=()=>demo;
             for(int frame=0;frame<5;frame++) spectrum.Tick();
-            Capture(view,"preview.png");
+            Capture(view,"bin/Tests/main-ru.png");
             spectrum.SetDots(true);
             Capture(view,"bin/Tests/dots.png");
             spectrum.SetDots(false);
             var power=surface.Children.OfType<Button>().Single(b=>(string)b.ToolTip=="Выключить обработку");
-            var sections=surface.Children.OfType<Border>().Where(b=>b.Child is Canvas).ToArray();
+            var sections=EqPanels(surface).Select(c=>(Border)c.Parent).ToArray();
             power.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             Assert(sections.All(b=>b.Opacity==1),"No gain change before accepting");
             Capture(view,"bin/Tests/volume.png");
@@ -89,7 +103,7 @@ internal static class Tests
             power.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             var presetsButton=surface.Children.OfType<Button>().Single(b=>b.Content.ToString().StartsWith("Пресеты"));
             presetsButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            var presets=view.Children.OfType<Canvas>().ElementAt(1);
+            var presets=Panel(view,"Пресеты");
             Assert(presets.Visibility==Visibility.Visible && view.Children.OfType<Canvas>().Last().Visibility==Visibility.Collapsed,"Separate preset drawer");
             Assert(presets.Children.OfType<TextBlock>().Count(t=>t.Text=="✓" && t.Visibility==Visibility.Visible)==1,"Selected preset");
             Capture(view,"bin/Tests/presets.png");
@@ -98,6 +112,20 @@ internal static class Tests
             Assert(presets.Visibility==Visibility.Collapsed,"Settings hide presets");
             Capture(view,"bin/Tests/setup.png");
             var drawer=view.Children.OfType<Canvas>().Last();
+            drawer.Children.OfType<Button>().Single(b=>b.Content.ToString().StartsWith("О приложении")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            var about=Panel(view,"О приложении");
+            Assert(about.Visibility==Visibility.Visible && drawer.Visibility==Visibility.Collapsed,"About opens from settings");
+            window.ShowUpdateResult(Updates.Current);
+            Capture(view,"bin/Tests/about.png");
+            window.ShowDrawer(false);
+            var banner=surface.Children.OfType<Border>().Single(b=>b.Width==486);
+            Assert(banner.Visibility==Visibility.Collapsed,"Same version should not notify");
+            window.ShowUpdateResult(new Version(Updates.Current.Major,Updates.Current.Minor,Updates.Current.Build+1));
+            Assert(banner.Visibility==Visibility.Visible,"New release notification");
+            Capture(view,"bin/Tests/update.png");
+            ((Canvas)banner.Child).Children.OfType<Button>().Single(b=>(string)b.Content=="Позже").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert(banner.Visibility==Visibility.Collapsed,"Dismiss update notice");
+            window.ShowDrawer(true);
             foreach(string tip in new[]{"Медленно","Сиреневый","Быстро"})
                 drawer.Children.OfType<Button>().Single(b=>b.Content.ToString()==tip || (string)b.ToolTip==tip).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             Assert(Art.Accent==Art.Themes[2] && dials[0].Speed==2,"Appearance controls");
@@ -108,6 +136,79 @@ internal static class Tests
         }
         catch(Exception ex) { Console.Error.WriteLine(ex); return 1; }
     }
+    static Canvas Panel(Canvas view,string title)=>view.Children.OfType<Canvas>().Single(c=>c.Children.OfType<TextBlock>().Any(t=>t.Text==title));
+    static Canvas[] EqPanels(Canvas surface)=>surface.Children.OfType<Border>().Select(b=>b.Child).OfType<Canvas>().Where(c=>c.Children.OfType<Fader>().Any()).ToArray();
+    static void TestLanguages()
+    {
+        string file=Path.Combine(Path.GetTempPath(),Guid.NewGuid()+".txt");
+        var prefs=new Settings(file);
+        var window=new Studio(true,prefs);
+        try {
+            var view=(Canvas)window.Preview;
+            var surface=(Canvas)view.Children[0];
+            var drawer=Panel(view,"Settings");
+            Assert(Lang.Code=="en" && prefs.Locale=="en","Default language");
+            var screen=EqPanels(surface).First().Children.OfType<Analyzer>().Single();
+            var demo=Enumerable.Range(0,40).Select(i=>(float)(.53+.19*Math.Sin(i*.86)+.12*Math.Cos(i*1.91)+.10*Math.Sin(i*.34))).ToArray();
+            screen.Source=()=>demo;
+            for(int i=0;i<6;i++) screen.Tick();
+            Capture(view,"preview.png");
+            window.ShowDrawer(true);
+            foreach(int i in new[]{0,2,3,4,5,1}) {
+                var pick=drawer.Children.OfType<Button>().Single(b=>b.Content.ToString().StartsWith(Lang.T("Язык")+" "));
+                pick.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                var languages=Panel(view,Lang.T("Язык"));
+                if(i==0) Capture(view,"bin/Tests/languages.png");
+                languages.Children.OfType<Button>().Single(b=>(string)b.Content==Lang.Names[i]).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Assert(Lang.Code==Lang.Codes[i] && drawer.Visibility==Visibility.Visible,"Switch language in place");
+                prefs.Save(prefs.Snapshot());
+                var saved=new Settings(file); saved.Load();
+                Assert(saved.Locale==Lang.Codes[i],"Persist language");
+                Capture(view,"bin/Tests/settings-"+Lang.Code+".png");
+                window.ShowDrawer(true,true);
+                var presets=Panel(view,Lang.T("Пресеты"));
+                Assert(presets.Children.OfType<Button>().Any(b=>(string)b.Content==Lang.T("Сильный бас")),"Localized preset");
+                Capture(view,"bin/Tests/presets-"+Lang.Code+".png");
+                window.ShowDrawer(true,showAbout:true);
+                window.ShowUpdateResult(Updates.Current);
+                Capture(view,"bin/Tests/about-"+Lang.Code+".png");
+                window.ShowDrawer(true);
+            }
+            Console.WriteLine("All six languages switched and persisted");
+        } finally { window.Close(); File.Delete(file); }
+    }
+    static void TestVersions()
+    {
+        Version Parse(string tag,string draft="false",string preview="false") {
+            var json=$"{{\"tag_name\":\"{tag}\",\"draft\":{draft},\"prerelease\":{preview}}}";
+            using var stream=new MemoryStream(System.Text.Encoding.UTF8.GetBytes(json));
+            return Updates.Parse(stream);
+        }
+        Assert(Parse("v2.1.10")>Parse("2.1.9"),"Numeric release order");
+        foreach(var item in new[]{("v3.0.0","true","false"),("v3.0.0","false","true"),("v3.0.0-beta","false","false")}) {
+            try { Parse(item.Item1,item.Item2,item.Item3); throw new Exception("Unexpected release accepted"); }
+            catch(InvalidDataException) { }
+        }
+        try {
+            Updates.Verify(new Updates.Asset { Size=1,Digest="sha256:"+new string('0',64) },new byte[]{42});
+            throw new Exception("Bad update digest accepted");
+        } catch(InvalidDataException) { }
+        if(Environment.GetEnvironmentVariable("SACRED_TEST_RELEASE")=="1") {
+            var token=System.Threading.CancellationToken.None;
+            var latest=Updates.Latest(token).GetAwaiter().GetResult();
+            var bytes=Updates.Download(latest,token).GetAwaiter().GetResult();
+            var scratch=Directory.CreateDirectory(Path.Combine(Path.GetTempPath(),Guid.NewGuid().ToString("N")));
+            try {
+                string path=Path.Combine(scratch.FullName,"SacredEqualizer.exe");
+                File.WriteAllText(path,"original");
+                try { Updates.Swap(path,latest,bytes,()=>throw new InvalidOperationException("Simulated launch failure")); }
+                catch(InvalidOperationException) { }
+                Assert(File.ReadAllText(path)=="original","Restore previous file");
+                Updates.Swap(path,latest,bytes,()=>Assert(File.ReadAllBytes(path).SequenceEqual(bytes),"Verify replacement"));
+                Console.WriteLine("GitHub download, verification, replacement and rollback passed: "+latest);
+            } finally { scratch.Delete(true); }
+        }
+    }
     static void ClickPrompt(Canvas view,string label)
     {
         var dialog=(Canvas)((Border)((Border)view.Children[view.Children.Count-1]).Child).Child;
@@ -115,7 +216,7 @@ internal static class Tests
     }
     static void TestVolumeCancel()
     {
-        var settings=new Settings();
+        var settings=new Settings { Locale="ru" };
         var window=new Studio(true,settings);
         var view=(Canvas)window.Preview;
         var surface=(Canvas)view.Children[0];
@@ -146,7 +247,7 @@ internal static class Tests
                 var surface=(Canvas)view.Children[0];
                 var drawer=view.Children.OfType<Canvas>().Last();
                 window.ShowDrawer(true);
-                var toggle=drawer.Children.OfType<Button>().Single(b=>b.Content.ToString().StartsWith("Предупреждения о громкости:"));
+                var toggle=drawer.Children.OfType<Button>().Single(b=>b.Content.ToString().StartsWith(Lang.T("Предупреждения о громкости: ")));
                 toggle.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 window.ShowDrawer(false);
                 window.Close();
@@ -154,7 +255,7 @@ internal static class Tests
                 Assert(prefs.VolumeWarnings==(pass==1),"Remember warning preference across sessions");
                 var reopened=new Studio(true,prefs);
                 surface=(Canvas)((Canvas)reopened.Preview).Children[0];
-                var power=surface.Children.OfType<Button>().Single(b=>(string)b.ToolTip=="Выключить обработку");
+                var power=surface.Children.OfType<Button>().Single(b=>(string)b.ToolTip==Lang.T("Выключить обработку"));
                 power.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 Assert(prefs.Current.Enabled==prefs.VolumeWarnings,"Only apply the jump immediately when warnings are off");
                 reopened.Close();
@@ -162,6 +263,80 @@ internal static class Tests
             }
             Console.WriteLine("Persistent volume warnings off/on passed");
         } finally { File.Delete(file); }
+    }
+    static void TestDrag()
+    {
+        foreach(var f in new[]{new Fader("Бас",true,true),new Fader("Усиление",true),new Fader("31")}) {
+            int writes=0,applied=0;
+            f.SetLevel(0,false);
+            f.Adjust+=v=>{ writes++; applied=v; f.SetLevel(v,false); };
+            f.BeginDrag();
+            for(int i=0;i<100;i++) f.Set(i%11);
+            f.Set(8);
+            Assert(writes==0,"No intermediate profile changes");
+            f.EndDrag(true);
+            Assert(writes==1 && applied==8,"One change on release");
+            f.BeginDrag(); f.Set(2); f.EndDrag(false);
+            f.BeginDrag(); f.Set(0); f.Set(8); f.EndDrag(true);
+            Assert(writes==1,"Cancelled and unchanged gestures");
+        }
+        Console.WriteLine("Drag commit tests passed");
+    }
+    static void TestVisualizer()
+    {
+        string file=Path.Combine(Path.GetTempPath(),Guid.NewGuid()+".txt");
+        try {
+            foreach(bool dots in new[]{false,true}) {
+                var prefs=new Settings(file){Dots=dots,Live=true};
+                prefs.Save(prefs.Snapshot());
+                prefs=new Settings(file); prefs.Load();
+                var studio=new Studio(true,prefs);
+                var root=(Canvas)studio.Preview;
+                var surface=(Canvas)root.Children[0];
+                var face=EqPanels(surface).First();
+                var analyzer=face.Children.OfType<Analyzer>().Single();
+                Assert(analyzer.Live && analyzer.Dots==dots,"Restore spectrum style");
+                Capture(root,dots?"bin/Tests/silent-dots.png":"bin/Tests/silent-neon.png");
+                var idle=Png(analyzer,600,164);
+                analyzer.Source=()=>Enumerable.Repeat(.7f,SpectrumSource.Count).ToArray();
+                analyzer.Tick(); root.UpdateLayout();
+                Assert(!idle.SequenceEqual(Png(analyzer,600,164)),"Spectrum responds to signal");
+                analyzer.Source=null;
+                for(int tick=0;tick<100;tick++) analyzer.Tick();
+                root.UpdateLayout();
+                Assert(idle.SequenceEqual(Png(analyzer,600,164)),"Silence restores idle spectrum");
+                analyzer.SetLive(false); root.UpdateLayout();
+                Assert(!idle.SequenceEqual(Png(analyzer,600,164)),"Manual graph is distinct from idle spectrum");
+                studio.Close();
+            }
+        } finally { File.Delete(file); }
+        Console.WriteLine("Visualizer restart and silence tests passed");
+    }
+    static void TestFileLocks()
+    {
+        var dir=Directory.CreateDirectory(Path.Combine(Path.GetTempPath(),Guid.NewGuid().ToString("N")));
+        try {
+            string profile=Path.Combine(dir.FullName,"SacredEqualizer.txt");
+            string local=Path.Combine(dir.FullName,"player.txt");
+            File.WriteAllText(Path.Combine(dir.FullName,"config.txt"),"# Sacred Equalizer: managed include\r\nInclude: SacredEqualizer.txt");
+            File.WriteAllText(profile,LinkedProfile.Format(new Mix()));
+            var link=LinkedProfile.Open(dir.FullName,local);
+            using(var reader=File.OpenRead(profile)) {
+                var release=System.Threading.Tasks.Task.Delay(85).ContinueWith(_=>reader.Dispose());
+                link.Apply(new Mix { Bass=6 });
+                release.GetAwaiter().GetResult();
+            }
+            Assert(LinkedProfile.Open(dir.FullName,local).Current.Bass==6,"Profile retry after sharing violation");
+            var prefs=new Settings(local);
+            prefs.Save(prefs.Snapshot());
+            var original=File.ReadAllText(local);
+            using(var reader=File.OpenRead(local)) {
+                try { prefs.Save("blocked"); throw new Exception("Expected a file lock"); }
+                catch(IOException ex) { Assert(ex.Message.Contains("player.txt"),"Identify locked file"); }
+            }
+            Assert(original==File.ReadAllText(local) && dir.GetFiles("*.tmp").Length==0,"Keep locked original and clean temp files");
+        } finally { dir.Delete(true); }
+        Console.WriteLine("Transient and persistent file locks passed");
     }
     static void TestMigration()
     {
@@ -186,17 +361,17 @@ internal static class Tests
     static void TestSaveButton()
     {
         string file=Path.Combine(Path.GetTempPath(),Guid.NewGuid().ToString("N")+".txt");
-        var window=new Studio(true,new Settings(file));
+        var window=new Studio(true,new Settings(file){ Locale="ru" });
         try {
             window.ShowDrawer(true,true);
-            var drawer=((Canvas)window.Preview).Children.OfType<Canvas>().ElementAt(1);
+            var drawer=Panel((Canvas)window.Preview,"Пресеты");
             Button Find(string title)=>drawer.Children.OfType<Button>().Single(b=>b.Content.ToString()==title);
             void Click(Button b)=>b.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             var button=Find("Сохранить");
             Click(button);
             var loaded=new Settings(file); loaded.Load();
             Assert(loaded.Favorite.Matches(1) && (string)button.Content=="Сохранено","Save and reload");
-            Click(Find("Глубина")); Click(button);
+            Click(Find("Сильный бас")); Click(button);
             loaded.Load();
             Assert(loaded.Favorite.Matches(1) && (string)button.Content=="Заменить?","Protect old favorite");
             Click(button); loaded.Load();

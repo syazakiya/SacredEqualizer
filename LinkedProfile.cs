@@ -26,7 +26,7 @@ internal sealed class LinkedProfile
     static bool Linked(string config)
     {
         if(!File.Exists(config)) return false;
-        var lines=File.ReadAllLines(config);
+        var lines=ProfileFiles.Retry(config,()=>File.ReadAllLines(config));
         int i=Array.IndexOf(lines,"Include: SacredEqualizer.txt");
         return i>0 && lines[i-1].StartsWith("# Sacred Equalizer: managed include",StringComparison.Ordinal) &&
             lines.Count(l=>l.Trim().Equals(lines[i],StringComparison.OrdinalIgnoreCase))==1;
@@ -41,7 +41,7 @@ internal sealed class LinkedProfile
     {
         this.config=config;
         path=Path.Combine(Path.GetDirectoryName(config),"SacredEqualizer.txt");
-        last=File.ReadAllText(path);
+        last=ProfileFiles.Retry(path,()=>File.ReadAllText(path));
         var state=last.Split('\n').FirstOrDefault(l=>l.StartsWith(State,StringComparison.Ordinal));
         string saved=state==null ? File.ReadLines(legacy).FirstOrDefault() : state.Substring(State.Length).Trim();
         if(saved==null) throw new InvalidDataException("Нет сохранённых настроек системного профиля.");
@@ -76,15 +76,10 @@ internal sealed class LinkedProfile
     {
         string text=Format(mix);
         if(text==last) return;
-        string tmp=path+"."+Guid.NewGuid().ToString("N")+".tmp";
-        try {
-            using(var file=new FileStream(tmp,FileMode.CreateNew,FileAccess.Write,FileShare.None)) {
-                var data=Encoding.ASCII.GetBytes(text); file.Write(data,0,data.Length);
-            }
+        ProfileFiles.Replace(path,Encoding.ASCII.GetBytes(text),()=>{
             if(!Linked(config) || (File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0 || File.ReadAllText(path)!=last)
                 throw new IOException("Системный профиль изменился. Перезапустите Sacred Equalizer для синхронизации.");
-            File.Replace(tmp,path,null);
-            last=text; Current=mix;
-        } finally { File.Delete(tmp); }
+        });
+        last=text; Current=mix;
     }
 }

@@ -20,7 +20,8 @@ internal sealed class Analyzer : FrameworkElement
     readonly Brush[] fills=new Brush[10];
     public Func<float[]> Source;
     Mix mix;
-    bool available, active, requested=true;
+    bool available, active, requested;
+    internal bool Dots=>dots;
     public bool Live {get; private set;}=true;
     public static string Tint(int i)=>Accent==Themes[0]?Tints[i]:Accent;
     public Analyzer() { timer.Tick+=(_,_)=>Tick(); }
@@ -69,7 +70,7 @@ internal sealed class Analyzer : FrameworkElement
     public void Set(Mix value)
     {
         mix=value;
-        if(!Live || !active) InvalidateVisual();
+        if(!Live) InvalidateVisual();
     }
     public void SetLive(bool live)
     {
@@ -88,6 +89,7 @@ internal sealed class Analyzer : FrameworkElement
         {
             timer.Stop();
             available=active=false; Array.Clear(levels,0,levels.Length); Array.Clear(peaks,0,peaks.Length);
+            Array.Clear(hold,0,hold.Length); InvalidateVisual();
         }
     }
     internal void Tick()
@@ -111,6 +113,17 @@ internal sealed class Analyzer : FrameworkElement
         const double floor=135;
         int count=dots?80:40;
         double step=600.0/count;
+        // Keep the selected display at its zero level during silence or device startup.
+        if(!active) {
+            dc.PushOpacity(.48);
+            for(int i=0;i<count;i++) {
+                double x=(i+.5)*step;
+                if(dots) dc.DrawEllipse(cap,null,new Point(x,floor-3),1.6,1.6);
+                else dc.DrawRoundedRectangle(Ink(Accent),null,new Rect(x-6,floor-4,12,3),1,1);
+            }
+            dc.Pop();
+            return;
+        }
         for(int i=0;i<count;i++) {
             int bin=dots?i/2:i;
             double level=levels[bin],peak=peaks[bin];
@@ -134,7 +147,7 @@ internal sealed class Analyzer : FrameworkElement
     protected override void OnRender(DrawingContext dc)
     {
         if(mix==null) return;
-        if(Live && active) { Spectrum(dc); return; }
+        if(Live) { Spectrum(dc); return; }
         var grid=new Pen(Ink("#252931"),1);
         const int x=34, top=16, h=120, spacing=55;
         string[] hz={"31","63","125","250","500","1k","2k","4k","8k","16k"};

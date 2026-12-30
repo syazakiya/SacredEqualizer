@@ -11,6 +11,9 @@ namespace SacredEqualizer;
 
 internal static class Art
 {
+    // The settings loader can touch Art before WPF registers the pack URI parser.
+    static readonly Lazy<FontFamily> font=new(()=>new FontFamily(new Uri("pack://application:,,,/"),"./#Onest"));
+    public static FontFamily InterfaceFont=>font.Value;
     public static readonly string[] Themes={"#64E5D5","#78BBFF","#B99BFF","#FF92C7","#FFA875","#F7D674","#E5E8F0"};
     public const int Pink=3;
     public static string Accent=Themes[Pink];
@@ -30,7 +33,7 @@ internal static class Art
     public static void Label(DrawingContext dc, string text, double size, string color, double x, double y, bool bold = false)
     {
         var f = new FormattedText(text, CultureInfo.InvariantCulture, FlowDirection.LeftToRight,
-            new Typeface(new FontFamily("Segoe UI"), FontStyles.Normal, bold ? FontWeights.SemiBold : FontWeights.Normal, FontStretches.Normal),
+            new Typeface(InterfaceFont, FontStyles.Normal, bold ? FontWeights.SemiBold : FontWeights.Normal, FontStretches.Normal),
             size, Ink(color), 1.0);
         dc.DrawText(f, new Point(x - f.Width / 2, y - f.Height / 2));
     }
@@ -61,8 +64,21 @@ internal sealed class Fader : FrameworkElement
 {
     readonly bool dial, bass;
     readonly int min, max;
-    readonly string caption;
+    readonly string captionKey;
+    string caption;
     public event Action<int> Adjust;
+    // Preview the gesture locally. Only the final position can reach the audio thread or APO.
+    int? dragStart;
+    internal void BeginDrag() => dragStart=value;
+    internal void EndDrag(bool commit)
+    {
+        if(!dragStart.HasValue) return;
+        int before=dragStart.Value, target=value;
+        dragStart=null;
+        SetLevel(before,false);
+        if(commit && target!=before) Adjust?.Invoke(target);
+        InvalidateVisual();
+    }
     int value=int.MinValue;
     readonly int band;
     public int Speed=1;
@@ -73,26 +89,35 @@ internal sealed class Fader : FrameworkElement
         if(value==target) return;
         double from=Level;
         value=target;
-        AutomationProperties.SetName(this, caption + ": " + Art.Signed(value) + " дБ");
+        AutomationProperties.SetName(this,caption+": "+Art.Signed(value)+" "+Lang.T("дБ"));
         SetValue(VisualLevel,(double)target);
         BeginAnimation(VisualLevel,animate && SystemParameters.ClientAreaAnimation ? new DoubleAnimation(from,target,TimeSpan.FromMilliseconds(220)) {
             EasingFunction=new CubicEase { EasingMode=EasingMode.EaseOut },FillBehavior=FillBehavior.Stop } : null);
     }
     public Fader(string name, bool dial = false, bool bass = false, int index=0)
     {
-        this.dial = dial; this.bass = bass; caption = name;
+        this.dial = dial; this.bass = bass; captionKey = name;
         min = bass ? 0 : dial ? -24 : -12; max = dial ? 24 : 12;
         band=index;
         Width = dial ? 242 : 82; Height = dial ? 222 : 204;
         Focusable = true; Cursor = Cursors.ScrollNS;
-        ToolTip = name + " · тяните вверх или вниз, двойной щелчок — 0 дБ" + (dial ? " · Shift — точно" : "");
+        Localize();
         MouseEnter += (_,_) => InvalidateVisual(); MouseLeave += (_,_) => InvalidateVisual();
         IsKeyboardFocusedChanged += (_,_) => InvalidateVisual();
     }
-    void Set(double v)
+    public void Localize()
+    {
+        caption=dial?Lang.T(captionKey):captionKey.Replace("кГц",Lang.T("кГц"));
+        ToolTip=caption+Lang.T(" · тяните вверх или вниз, двойной щелчок — 0 дБ")+(dial?Lang.T(" · Shift — точно"):"");
+        if(value!=int.MinValue) AutomationProperties.SetName(this,caption+": "+Art.Signed(value)+" "+Lang.T("дБ"));
+        InvalidateVisual();
+    }
+    internal void Set(double v)
     {
         int result = Math.Max(min,Math.Min(max,(int)Math.Round(v)));
-        if(result != value) Adjust?.Invoke(result);
+        if(result==value) return;
+        if(dragStart.HasValue) SetLevel(result,false);
+        else Adjust?.Invoke(result);
     }
     protected override void OnKeyDown(KeyEventArgs e)
     {
@@ -125,11 +150,21 @@ internal sealed class Fader : FrameworkElement
         Focus(); e.Handled = true;
         if(e.ClickCount == 2) { Set(0); return; }
         y0 = e.GetPosition(this).Y; position = value;
-        CaptureMouse();
+        if(!CaptureMouse()) return;
+        BeginDrag();
         if(!dial) Set((94-y0)/6);
     }
-    protected override void OnMouseLeftButtonUp(MouseButtonEventArgs e) { ReleaseMouseCapture(); }
-    protected override void OnLostMouseCapture(MouseEventArgs e) { InvalidateVisual(); }
+    protected override void OnMouseLeftButtonUp(MouseButtonEventArgs e)
+    {
+        if(!IsMouseCaptured) return;
+        e.Handled=true;
+        ReleaseMouseCapture();
+    }
+    protected override void OnLostMouseCapture(MouseEventArgs e)
+    {
+        EndDrag(Mouse.LeftButton==MouseButtonState.Released);
+        base.OnLostMouseCapture(e);
+    }
     protected override void OnMouseMove(MouseEventArgs e)
     {
         if(!IsMouseCaptured) return;
@@ -172,7 +207,7 @@ internal sealed class Fader : FrameworkElement
             dc.DrawEllipse(Brushes.White,null,p,hover?5:4,hover?5:4);
             dc.DrawEllipse(Art.Gradient(hover?"#3C404B":"#292C33","#0B0C10",90), new Pen(Art.Ink(hover?"#8189A0":"#43464F"),1),center,43,43);
             Art.Label(dc,Art.Signed(value),28,"#FFFFFF",121,94,true);
-            Art.Label(dc,"дБ",12,"#BDC2D7",121,120);
+            Art.Label(dc,Lang.T("дБ"),12,"#BDC2D7",121,120);
             Art.Label(dc,Art.Signed(min),11,"#ABB0C8",82,153);
             Art.Label(dc,"+24",11,"#ABB0C8",160,153);
             Art.Label(dc,caption,15,"#F5F6FF",121,179,true);
