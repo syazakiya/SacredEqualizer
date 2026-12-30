@@ -64,6 +64,7 @@ internal sealed class Mix
     public double Peak=>Enumerable.Range(0,Knots.Length).Max(Gain);
     public int Reserve => Auto && Peak > 0 ? (int)Math.Ceiling(Peak) + 1 : 0;
     public const int MaxMaster=48;
+    public const int MaxRise=6;
     public int Preamp => Math.Min(MaxMaster,Master) - Reserve;
     // Keep the EQ itself within unity, even if the optional effect fails to load.
     int FlatPreamp => Math.Min(-Reserve,-(int)Math.Ceiling(Math.Max(0,Peak)));
@@ -78,7 +79,8 @@ internal sealed class Mix
     {
         Bass=favorite.Bass;
         LegacyBass=favorite.LegacyBass;
-        Master=DriveVersion==favorite.DriveVersion?favorite.Master:0;
+        // A preset may reduce Master, never turn a stored boost back on.
+        Master=!LegacyDrive && DriveVersion==favorite.DriveVersion?Math.Min(Master,favorite.Master):0;
         Auto=favorite.Auto;
         Enabled=favorite.Enabled;
         Bands=(int[])favorite.Bands.Clone();
@@ -121,6 +123,7 @@ internal sealed class Settings
             local.Enabled=false;
             local.Master=0;
         }
+        if(!local.Enabled || local.Master>Mix.MaxRise) local.Master=0;
         Current=local;
         Favorite=rows.Length>1 && rows[1].Length>0?Mix.Decode(rows[1]):null;
         if(rows.Length>2) {
@@ -133,7 +136,7 @@ internal sealed class Settings
                 VolumeWarnings=options.Length<5 || options[4]!="0";
                 Locale=options.Length>5 && Lang.Codes.Contains(options[5]) ? options[5] : "en";
                 if(Favorite!=null && options.Length>6) {
-                    Favorite.DriveVersion=options[6] switch { "system"=>1,"system2"=>2,"system3"=>3,_=>0 };
+                    Favorite.DriveVersion=options[6] switch { "system"=>1,"system2"=>2,"system3"=>3,"system4"=>4,_=>0 };
                     Favorite.LegacyBass=options.Length>7 && options[7]=="shelf";
                 }
             }
@@ -145,7 +148,7 @@ internal sealed class Settings
         bool system=Linked || local.SystemDrive;
         // Even an older player reading just the first line must get a safe fallback.
         if(system) { local.Enabled=false; local.Master=0; }
-        string version=Favorite?.DriveVersion switch { 1=>"system",2=>"system2",3=>"system3",_=>"local" };
+        string version=Favorite?.DriveVersion switch { 1=>"system",2=>"system2",3=>"system3",4=>"system4",_=>"local" };
         return $"{local.Encode()}\r\n{Favorite?.Encode()}\r\n{Theme},{Speed},{(Live?1:0)},{(Dots?1:0)},{(VolumeWarnings?1:0)},{Locale},{version},"+
             (Favorite?.LegacyBass==true?"shelf":"punch")+"\r\n"+(system?"apo":"local");
     }

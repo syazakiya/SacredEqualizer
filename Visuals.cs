@@ -116,6 +116,7 @@ internal sealed class Fader : FrameworkElement
     internal void Set(double v)
     {
         int result = Math.Max(min,Math.Min(max,(int)Math.Round(v)));
+        if(dial && !bass && value!=int.MinValue) result=Math.Min(result,(dragStart??value)+Mix.MaxRise);
         if(result==value) return;
         if(dragStart.HasValue) SetLevel(result,false);
         else Adjust?.Invoke(result);
@@ -124,7 +125,7 @@ internal sealed class Fader : FrameworkElement
     {
         switch(e.Key)
         {
-            case Key.Up: case Key.Right: Set(value+1); break;
+            case Key.Up: case Key.Right: if(!e.IsRepeat || !dial || bass) Set(value+1); break;
             case Key.Down: case Key.Left: Set(value-1); break;
             case Key.Home: case Key.D0: Set(0); break;
             default: return;
@@ -132,11 +133,22 @@ internal sealed class Fader : FrameworkElement
         e.Handled = true;
     }
     int wheel;
+    int wheelStart,lastWheel;
+    bool scrolling;
+    internal void Scroll(int steps,int timestamp)
+    {
+        if(dial && !bass && steps>0) {
+            // One wheel burst counts as one gesture, including free-spinning wheels.
+            if(!scrolling || unchecked((uint)(timestamp-lastWheel))>400) wheelStart=value;
+            scrolling=true; lastWheel=timestamp;
+            Set(Math.Min(value+steps,wheelStart+Mix.MaxRise));
+        } else { scrolling=false; Set(value+steps); }
+    }
     protected override void OnMouseWheel(MouseWheelEventArgs e)
     {
         wheel+=e.Delta;
         int steps=wheel/120; wheel%=120;
-        if(steps!=0) Set(value+steps);
+        if(steps!=0) Scroll(steps,e.Timestamp);
         e.Handled=true;
     }
     double y0, position;
@@ -172,6 +184,7 @@ internal sealed class Fader : FrameworkElement
         double y = e.GetPosition(this).Y;
         if(!dial) { Set((94-y)/6); return; }
         position=Drag(position,y0-y,(Keyboard.Modifiers & ModifierKeys.Shift)!=0);
+        if(!bass && dragStart.HasValue) position=Math.Min(position,dragStart.Value+Mix.MaxRise);
         y0=y;
         Set(position);
         InvalidateVisual();

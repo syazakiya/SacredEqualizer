@@ -25,7 +25,8 @@ internal sealed class LinkedProfile
     // Don't silently apply the hidden remainder when a local track is opened.
     public Mix InitialMix() {
         var initial=Current.Copy();
-        if(!initial.SystemDrive) initial.Master=initial.SystemMaster;
+        if(!initial.Enabled || initial.LegacyDrive) initial.Master=0;
+        else if(!initial.SystemDrive) initial.Master=initial.SystemMaster;
         return initial;
     }
     public bool NeedsCorrection {get; private set;}
@@ -79,7 +80,11 @@ internal sealed class LinkedProfile
             }
             mix=found??throw new InvalidDataException("Системный профиль изменён другой программой. Автоматическая запись отключена.");
         }
-        if(mix.Master<0 || last!=Format(mix,state!=null)) mix.Master=0;
+        // First verify the exact original including its DLL and normalized Drive.
+        // Keep the version marker for the upgrade button, never arm the old DSP.
+        if(mix.Enabled && mix.SystemDrive && !mix.LegacyDrive && mix.Master>0 && !ModuleReady(mix))
+            mix.SetSystemDrive(false);
+        if(mix.LegacyDrive || (mix.Enabled && mix.SystemDrive && mix.Master>Mix.MaxRise) || mix.Master<0 || last!=Format(mix,state!=null)) mix.Master=0;
         NeedsCorrection=mix.Enabled && last!=Format(mix,state!=null);
         Current=mix;
     }
@@ -100,7 +105,7 @@ internal sealed class LinkedProfile
                 var points=Mix.Knots.Select((hz,i)=>hz+" "+m.Gain(i).ToString("0.##",CultureInfo.InvariantCulture));
                 text.AppendLine("GraphicEQ: "+string.Join("; ",points));
             }
-            if(m.SystemDrive && m.Master>0) {
+            if(m.SystemDrive && (!m.LegacyDrive || m.Master>0)) {
                 string drive=(Math.Min(Mix.MaxMaster,m.Master)/(double)Mix.MaxMaster).ToString("0.########",CultureInfo.InvariantCulture);
                 text.AppendLine("VSTPlugin: Library "+MasterModule.FileName(m.DriveVersion)+" Drive "+drive);
             }
@@ -115,12 +120,16 @@ internal sealed class LinkedProfile
     }
     // APO watches the entire config directory. It can start a reload on the
     // temporary file, before the atomic replacement has finished. Re-notify it
-    // once, only for a still-owned, unchanged bypass. Never rewrite config.txt.
+    // once after bypass or reducing drive, only for a still-owned profile.
     public void NotifyBypass()
     {
-        if(Current.Enabled) return;
+        if(!Current.Enabled) NotifyChange();
+    }
+    internal void NotifyChange()
+    {
         ProfileFiles.Retry(path,()=>{
             Verify(last);
+            VerifyModule(Current);
             File.SetLastWriteTimeUtc(path,DateTime.UtcNow);
             return true;
         });
@@ -142,13 +151,22 @@ internal sealed class LinkedProfile
             }
         }
     }
+    void VerifyModule(Mix mix)
+    {
+        // Legacy VST lines are read-only. V4's guard also runs at unity, so
+        // verify its payload before writing *any* active reference, even zero.
+        if(mix.Enabled && (mix.LegacyDrive?mix.Master!=0:!ModuleReady(mix)))
+            throw new IOException(Lang.T("Модуль Sacred Master недоступен. Подключите его заново или отключите усилитель."));
+    }
     public void Apply(Mix mix)
     {
-        if(mix.Enabled && mix.Master>0 && !ModuleReady(mix))
-            throw new IOException(Lang.T("Модуль Sacred Master недоступен. Сбросьте усиление на 0 дБ и подключите модуль заново."));
+        void VerifyWrite() { Verify(last); VerifyModule(mix); }
         string text=Format(mix);
-        if(text!=last) ProfileFiles.Replace(path,Encoding.ASCII.GetBytes(text),()=>Verify(last));
-        else ProfileFiles.Retry(path,()=>{ Verify(last); return true; });
+        if(text!=last) {
+            VerifyModule(mix);
+            ProfileFiles.Replace(path,Encoding.ASCII.GetBytes(text),VerifyWrite);
+        }
+        else ProfileFiles.Retry(path,()=>{ VerifyWrite(); return true; });
         last=text; Current=mix; NeedsCorrection=false;
     }
 }

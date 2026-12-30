@@ -14,8 +14,6 @@ internal sealed class Processor : ISampleProvider
     public WaveFormat WaveFormat => input.WaveFormat;
     readonly SpectrumSource.Analyzer fft;
     readonly int rate, channels;
-    readonly double release;
-    double limit=1;
     int untilFft, fade, fadeLength;
     public volatile Mix Desired;
     public volatile float[] Levels;
@@ -26,10 +24,14 @@ internal sealed class Processor : ISampleProvider
         public readonly Mix Settings;
         readonly BiQuadFilter[][] filters;
         readonly float gain;
+        readonly double extra,linear;
         public Bank(Mix m,int channels,int rate)
         {
             Settings=m;
-            gain=m.Enabled?(float)Math.Pow(10,m.Preamp/20.0):1;
+            gain=m.Enabled?(float)Math.Pow(10,(Math.Min(0,m.Master)-m.Reserve)/20.0):1;
+            int master=Math.Max(0,Math.Min(Mix.MaxMaster,m.Master));
+            extra=Math.Pow(10,master/20.0)-1;
+            linear=Math.Min(extra,.23+.24*master/Mix.MaxMaster);
             filters=new BiQuadFilter[channels][];
             for(int c=0;c<channels;c++)
             {
@@ -48,11 +50,33 @@ internal sealed class Processor : ISampleProvider
                 filters[c]=list.ToArray();
             }
         }
-        public float Process(float sample,int c)
+        float Filter(float sample,int c)
         {
+            // Keep malformed floating-point audio out of recursive filters.
+            if(float.IsNaN(sample) || float.IsInfinity(sample)) return 0;
+            sample=Math.Max(-8,Math.Min(8,sample));
             sample*=gain;
             foreach(var filter in filters[c]) sample=filter.Transform(sample);
-            return sample;
+            return float.IsNaN(sample) || float.IsInfinity(sample)?0:sample;
+        }
+        static double SoftCap(double x,double knee,double ceiling)
+        {
+            if(x<=knee) return x;
+            double above=x-knee,span=ceiling-knee;
+            return knee+span*above/(span+above);
+        }
+        public void Frame(float[] samples,int i,out double left,out double right)
+        {
+            left=Filter(samples[i],0);
+            right=filters.Length==2?Filter(samples[i+1],1):0;
+            double peak=Math.Max(Math.Abs(left),Math.Abs(right));
+            if(peak==0) return;
+            // Same deterministic stereo guard as Sacred Master 4. No limiter
+            // recovery during silence or after a transient. Bypass stays dry.
+            double addition=peak*linear+SoftCap(peak*(extra-linear),.003,.007);
+            double level=Settings.Enabled?SoftCap(peak+SoftCap(addition,.05,.07962),.40,.63):Math.Min(1,peak);
+            double scale=level/peak;
+            left*=scale; right*=scale;
         }
     }
 
@@ -64,7 +88,6 @@ internal sealed class Processor : ISampleProvider
         fft=new SpectrumSource.Analyzer(rate);
         current=new Bank(Desired=mix,channels,rate);
         fadeLength=rate/50;
-        release=1-Math.Exp(-1/(rate*.12));
     }
     public int Read(float[] buffer,int offset,int count)
     {
@@ -76,23 +99,17 @@ internal sealed class Processor : ISampleProvider
         }
         for(int i=offset;i<offset+n;i+=channels)
         {
-            double peak=0,mono=0;
-            for(int c=0;c<channels;c++)
+            current.Frame(buffer,i,out double left,out double right);
+            if(fade>0)
             {
-                float x=buffer[i+c];
-                if(float.IsNaN(x)||float.IsInfinity(x)) x=0;
-                float y=current.Process(x,c);
-                if(fade>0) y+=(previous.Process(x,c)-y)*fade/fadeLength;
-                if(float.IsNaN(y)||float.IsInfinity(y)) y=0;
-                buffer[i+c]=y;
-                peak=Math.Max(peak,Math.Abs(y)); mono+=y;
+                previous.Frame(buffer,i,out double oldL,out double oldR);
+                left+=(oldL-left)*fade/fadeLength;
+                right+=(oldR-right)*fade/fadeLength;
+                if(--fade==0) previous=null;
             }
-            if(fade>0 && --fade==0) previous=null;
-            // Stereo-linked sample limiter, instant attack and a 120 ms release.
-            limit+=release*(1-limit);
-            if(peak*limit>.98) limit=.98/peak;
-            for(int c=0;c<channels;c++) buffer[i+c]*=(float)limit;
-            fft.Add(mono*limit/channels);
+            buffer[i]=(float)left;
+            if(channels==2) buffer[i+1]=(float)right;
+            fft.Add((left+right)/channels);
         }
         untilFft-=n/channels;
         if(n>0 && untilFft<=0) { Levels=fft.Levels(); untilFft=rate/40; }

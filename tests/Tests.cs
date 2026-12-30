@@ -302,7 +302,21 @@ internal static class Tests
                     var panels=EqPanels(controls);
                     var master=panels[0].Children.OfType<Fader>().Last();
                     master.Set(0); master.Set(48);
-                    Assert(prefs.Current.Master==48 && controls.IsEnabled,"No prompt for a large master gain change");
+                    Assert(prefs.Current.Master==6 && controls.IsEnabled,"One step even with warning prompts off");
+                    for(int step=2;step<=8;step++) {
+                        master.BeginDrag();
+                        for(int j=0;j<50;j++) master.Set(48);
+                        master.EndDrag(true);
+                        Assert(prefs.Current.Master==step*6 && controls.IsEnabled,"One bounded rise per gesture up to 48");
+                    }
+                    controls.Children.OfType<Button>().Single(b=>(string)b.ToolTip==Lang.T("Выключить обработку")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    master.Set(48);
+                    controls.Children.OfType<Button>().Single(b=>(string)b.ToolTip==Lang.T("Включить обработку")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    Assert(prefs.Current.Master==0 && prefs.Current.Enabled,"No hidden boost after bypass");
+                    for(int j=0;j<40;j++) master.Scroll(1,j*20);
+                    Assert(prefs.Current.Master==6,"One free-spinning wheel gesture");
+                    master.Scroll(100,1200);
+                    Assert(prefs.Current.Master==12,"Next wheel gesture");
                     master.Set(0);
                     var band=panels[1].Children.OfType<Fader>().ElementAt(4);
                     band.Set(-12); band.Set(12);
@@ -334,10 +348,11 @@ internal static class Tests
         ClickPrompt(root,"Отмена");
         Assert(prefs.Current.Master==0,"Cancel large boost");
         dial.Set(100); ClickPrompt(root,"Применить");
-        Assert(prefs.Current.Master==48,"Master ceiling");
+        Assert(prefs.Current.Master==6,"Max rise per action");
         dial.Set(0); Assert(prefs.Current.Master==0,"Immediate master reset");
         studio.Close();
-        foreach(var f in new[]{new Fader("Бас",true,true),new Fader("Усиление",true),new Fader("31")}) {
+        var master=new Fader("Усиление",true);
+        foreach(var f in new[]{new Fader("Бас",true,true),master,new Fader("31")}) {
             int writes=0,applied=0;
             f.SetLevel(0,false);
             f.Adjust+=v=>{ writes++; applied=v; f.SetLevel(v,false); };
@@ -346,9 +361,9 @@ internal static class Tests
             f.Set(8);
             Assert(writes==0,"No intermediate profile changes");
             f.EndDrag(true);
-            Assert(writes==1 && applied==8,"One change on release");
+            Assert(writes==1 && applied==(f==master?6:8),"One change on release");
             f.BeginDrag(); f.Set(2); f.EndDrag(false);
-            f.BeginDrag(); f.Set(0); f.Set(8); f.EndDrag(true);
+            f.BeginDrag(); f.Set(0); f.Set(applied); f.EndDrag(true);
             Assert(writes==1,"Cancelled and unchanged gestures");
         }
         Console.WriteLine("Drag commit tests passed");
@@ -451,6 +466,11 @@ internal static class Tests
             File.WriteAllText(file,drive.Encode()+"\r\n\r\n3,1,1,1,0,ru");
             var old=Reopen();
             Assert(!old.Current.Enabled && old.Current.Master==0 && old.Current.Bass==8,"Ambiguous pre-2.1.8 snapshot is safe");
+            File.WriteAllText(file,drive.Encode()+"\r\n"+drive.Encode()+"\r\n3,1,1,1,0,ru,local,punch\r\nlocal");
+            old=Reopen();
+            Assert(old.Current.Enabled && old.Current.Master==0 && old.Current.Bass==8 && !old.VolumeWarnings,"No automatic local +48 on restart");
+            old.Current.RestoreFavorite(old.Favorite);
+            Assert(old.Current.Master==0 && old.Current.Bands[0]==12,"No local preset gain replay");
             prefs.Current=new Mix { Master=5 }; prefs.Save(prefs.Snapshot());
             Assert(Reopen().Current.Master==5,"Explicit local gain round trip");
             prefs.Linked=true; prefs.Save(prefs.Snapshot());
@@ -492,29 +512,53 @@ internal static class Tests
             Assert(File.ReadAllText(profile)==LinkedProfile.Format(previous),"Preview and cancellation do not touch APO");
             m.SetSystemDrive(true);
             link.Apply(m);
-            Assert(m.Master==0 && !File.ReadAllText(profile).Contains("VSTPlugin:") && Open().Current.SystemDrive,"Connect at unity");
+            Assert(m.Master==0 && File.ReadAllText(profile).Contains("VSTPlugin: Library SacredMaster4.dll Drive 0\r\n") && Open().Current.SystemDrive,"Connect with the guard at unity");
             var baseline=m.SystemPreamp;
             foreach(int level in Enumerable.Range(1,Mix.MaxMaster)) {
                 m=m.Copy(); m.Master=level;
                 string text=LinkedProfile.Format(m);
-                var vst=text.Split('\n').Single(x=>x.StartsWith("VSTPlugin: Library SacredMaster3.dll Drive "));
+                var vst=text.Split('\n').Single(x=>x.StartsWith("VSTPlugin: Library SacredMaster4.dll Drive "));
                 double drive=double.Parse(vst.Split(' ').Last(),CultureInfo.InvariantCulture);
                 Assert(text.IndexOf("GraphicEQ:")<text.IndexOf("VSTPlugin:") && Math.Abs(drive*48-level)<.00001,"System gain routing");
                 Assert(m.SystemLevel==baseline+level && m.SystemPreamp==baseline && m.LocalBoost==0,"No unprotected or double gain");
             }
             link.Apply(m);
             link=Open();
-            Assert(link.Current.SystemDrive && link.Current.Master==48 && !link.NeedsCorrection,"Drive profile round trip");
-            foreach(int oldVersion in new[]{1,2}) {
-                var oldDrive=m.Copy(); oldDrive.DriveVersion=oldVersion;
-                string legacyText=LinkedProfile.Format(m).Replace("# Sacred Master 3","# Sacred Master "+oldVersion).Replace("SacredMaster3.dll","SacredMaster"+oldVersion+".dll");
+            Assert(link.Current.SystemDrive && link.Current.Master==0 && link.NeedsCorrection,"Do not resume high gain on restart");
+            link.Apply(link.InitialMix());
+            Assert(!Open().NeedsCorrection && File.ReadAllText(profile).Contains("SacredMaster4.dll Drive 0\r\n"),"Correction leaves the guard in place");
+            File.SetLastWriteTimeUtc(profile,DateTime.UtcNow.AddDays(-1));
+            var beforeReset=File.GetLastWriteTimeUtc(profile);
+            link.NotifyChange();
+            Assert(File.GetLastWriteTimeUtc(profile)>beforeReset && File.ReadAllText(profile)==LinkedProfile.Format(link.Current),"Renotify an unchanged reset profile");
+            var bounded=new Settings(settings){Locale="ru",VolumeWarnings=false};
+            var studio=new Studio(true,bounded,link);
+            var master=EqPanels((Canvas)((Canvas)studio.Preview).Children[0]).First().Children.OfType<Fader>().Last();
+            for(int step=0;step<20;step++) master.Set(48);
+            Assert(bounded.Current.Master==6 && link.Current.Master==0,"Pending edits cannot accumulate into a large profile write");
+            studio.Close();
+            var low=m.Copy(); low.Master=5; link.Apply(low);
+            Assert(Open().Current.Master==5 && !Open().NeedsCorrection,"Low v4 boost round trip");
+            foreach(int oldVersion in new[]{1,2,3}) foreach(int oldLevel in new[]{0,1,48}) {
+                var oldDrive=m.Copy(); oldDrive.DriveVersion=oldVersion; oldDrive.Master=oldLevel;
+                string legacyText=LinkedProfile.Format(oldDrive);
                 File.WriteAllText(profile,legacyText);
-                link=Open();
-                Assert(link.Current.DriveVersion==oldVersion && link.Current.Master==48 && !link.NeedsCorrection && File.ReadAllText(profile)==legacyText,"Read v1/v2 without switching or altering the profile");
+                link=LinkedProfile.Open(dir.FullName,null,version=>version<4 || MasterModule.Matches(dll));
+                Assert(link.Current.DriveVersion==oldVersion && link.Current.Master==0 && link.NeedsCorrection==(oldLevel>0) && File.ReadAllText(profile)==legacyText,"Read legacy drive without rearming it");
                 var upgraded=link.InitialMix();
+                link.Apply(upgraded);
+                Assert(!File.ReadAllText(profile).Contains("VSTPlugin:") && !Open().NeedsCorrection,"Legacy gain removed on correction");
+                if(oldLevel>0) {
+                    try { link.Apply(oldDrive); throw new Exception("Legacy plug-in rearmed"); } catch(IOException) { }
+                    var ui=new Studio(true,new Settings(settings){Locale="ru",VolumeWarnings=false},link);
+                    var view=(Canvas)ui.Preview;
+                    var dial=EqPanels((Canvas)view.Children[0]).First().Children.OfType<Fader>().Last();
+                    dial.Set(1); ClickPrompt(view,"Отмена"); ui.Close();
+                    Assert(!File.ReadAllText(profile).Contains("VSTPlugin:"),"Old plug-in never enabled by a gesture");
+                }
                 upgraded.SetSystemDrive(true);
                 link.Apply(upgraded);
-                Assert(Open().Current.DriveVersion==3 && Open().Current.Master==0 && !File.ReadAllText(profile).Contains("VSTPlugin:"),"Explicit upgrade starts at zero");
+                Assert(Open().Current.DriveVersion==4 && Open().Current.Master==0 && File.ReadAllText(profile).Contains("SacredMaster4.dll Drive 0\r\n"),"Explicit upgrade starts at zero");
                 upgraded.RestoreFavorite(oldDrive);
                 Assert(upgraded.Master==0 && !upgraded.LegacyDrive,"Do not transfer legacy preset gain");
             }
@@ -529,12 +573,16 @@ internal static class Tests
             var recalled=m.Copy(); recalled.RestoreFavorite(previous);
             Assert(recalled.SystemDrive && recalled.Master==0,"Legacy preset never raises system gain");
             recalled.RestoreFavorite(prefs.Favorite);
-            Assert(recalled.Master==48 && recalled.SystemDrive,"Remember system preset type");
+            Assert(recalled.Master==0 && prefs.Favorite.DriveVersion==4 && prefs.Favorite.Master==48,"Remember system preset type without restoring high gain");
+            Assert(Open().InitialMix().Master==0,"Do not rearm saved boost on power on");
             var off=m.Copy(); off.Enabled=false;
             link.Apply(off);
             Assert(File.ReadAllLines(profile).All(x=>x.StartsWith("#")) && Open().Current.SystemDrive,"Bypass also unloads effect");
+            link=Open();
             File.WriteAllText(dll,"other");
             try { link.Apply(m); throw new Exception("Mismatched module accepted"); } catch(IOException) { }
+            var guarded=m.Copy(); guarded.Master=0;
+            try { link.Apply(guarded); throw new Exception("Mismatched module accepted at zero"); } catch(IOException) { }
             Assert(File.ReadAllText(profile)==LinkedProfile.Format(off),"Keep bypass if module is missing or changed");
             var missing=new Studio(true,new Settings(settings){Locale="ru"},link);
             var missingView=(Canvas)missing.Preview;
@@ -543,6 +591,17 @@ internal static class Tests
             ClickPrompt(missingView,"Отмена");
             missing.Close();
             Assert(File.ReadAllText(profile)==LinkedProfile.Format(off),"Cancelling module recovery preserves profile");
+            File.WriteAllText(profile,LinkedProfile.Format(m));
+            link=Open();
+            Assert(link.NeedsCorrection && !link.Current.SystemDrive && link.Current.Master==0,"Missing module must be detached before restoring its file");
+            link.Apply(link.InitialMix());
+            Assert(!File.ReadAllText(profile).Contains("VSTPlugin:"),"Can safely disconnect a mismatched module");
+            File.WriteAllText(profile,LinkedProfile.Format(guarded));
+            link=Open();
+            try { link.NotifyChange(); throw new Exception("Notified a mismatched module"); } catch(IOException) { }
+            var disconnected=link.InitialMix(); disconnected.SetSystemDrive(false);
+            link.Apply(disconnected);
+            Assert(!File.ReadAllText(profile).Contains("VSTPlugin:"),"Can remove unavailable guard at unity");
             m.SetSystemDrive(false); link.Apply(m);
             Assert(!Open().Current.SystemDrive && !File.ReadAllText(profile).Contains("VSTPlugin:") && File.ReadAllText(config)==include,"Disconnect without changing config.txt");
             Console.WriteLine("System master: 48 steps, zero start, preset migration, no double gain, bypass and missing module passed");
