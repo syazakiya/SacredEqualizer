@@ -15,7 +15,13 @@
     <Optimize>true</Optimize>
     <DebugType>none</DebugType>
     <CodePage>65001</CodePage>
-    <AppVersion Condition="'$(AppVersion)'==''">2.1.3</AppVersion>
+    <AppVersion Condition="'$(AppVersion)'==''">2.1.10</AppVersion>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Uninstaller)'=='true'">
+    <AssemblyName>Uninstall</AssemblyName>
+    <DefineConstants>SETUP;UNINSTALL</DefineConstants>
+    <IntermediateOutputPath>obj\Uninstall\</IntermediateOutputPath>
+    <OutputPath>..\bin\Uninstall\</OutputPath>
   </PropertyGroup>
   <ItemGroup>
     <Reference Include="System;System.Core;System.Xml;System.Xaml;WindowsBase;PresentationCore;PresentationFramework;System.Windows.Forms" />
@@ -24,7 +30,8 @@
     <Resource Include="..\Onest-Regular.ttf;..\Onest-SemiBold.ttf;..\Onest-OFL.txt">
       <Link>%(Filename)%(Extension)</Link>
     </Resource>
-    <EmbeddedResource Include="..\bin\Setup\SacredEqualizer.msi"><LogicalName>Package.msi</LogicalName></EmbeddedResource>
+    <EmbeddedResource Condition="'$(Uninstaller)'!='true'" Include="..\bin\Setup\SacredEqualizer.msi"><LogicalName>Package.msi</LogicalName></EmbeddedResource>
+    <EmbeddedResource Condition="'$(Uninstaller)'!='true'" Include="..\bin\Setup\Machine.msi"><LogicalName>Machine.msi</LogicalName></EmbeddedResource>
     <EmbeddedResource Include="Strings.tsv"><LogicalName>Strings.tsv</LogicalName></EmbeddedResource>
   </ItemGroup>
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />

@@ -1,12 +1,22 @@
 # Sacred Equalizer 2.1.10
 
-**[Download Sacred Equalizer for Windows](https://github.com/syazakiya/SacredEqualizer/releases/latest/download/SacredEqualizer.exe)** · [Installer 2.1.3](https://github.com/syazakiya/SacredEqualizer/releases/download/v2.1.3/SacredEqualizerSetup.exe) · **Settings → Language**: English (default), Русский, Español, Deutsch, Français, Português (BR). The app remembers your choice. System-wide EQ requires an existing Sacred Equalizer profile in Equalizer APO.
+## [Скачать установщик для Windows — SacredEqualizerSetup.exe](https://github.com/syazakiya/SacredEqualizer/releases/download/v2.1.10/SacredEqualizerSetup.exe)
+
+Для установки нужен только **SacredEqualizerSetup.exe**. Плеер уже внутри.
+
+[Download Windows installer](https://github.com/syazakiya/SacredEqualizer/releases/download/v2.1.10/SacredEqualizerSetup.exe) · [Версия без установки / Portable](https://github.com/syazakiya/SacredEqualizer/releases/latest/download/SacredEqualizer.exe) · [Все релизы](https://github.com/syazakiya/SacredEqualizer/releases)
 
 Музыкальный плеер с медиапанелью Spotify, 10-полосным эквалайзером, регулировкой баса и анализатором спектра. Работает на Windows 10 (1809 и новее) и Windows 11.
 
-**[Скачать плеер для Windows](https://github.com/syazakiya/SacredEqualizer/releases/latest/download/SacredEqualizer.exe)** · [Установщик 2.1.3](https://github.com/syazakiya/SacredEqualizer/releases/download/v2.1.3/SacredEqualizerSetup.exe) · [Релизы](https://github.com/syazakiya/SacredEqualizer/releases)
+**Settings → Language**: English (default), Русский, Español, Deutsch, Français, Português (BR). System-wide EQ requires an existing Sacred Equalizer profile in Equalizer APO.
 
-Закройте работающий Sacred Equalizer через меню в трее и запустите `SacredEqualizerSetup.exe`. Выберите папку, ярлык на рабочем столе и при желании автозапуск. Нажмите **Установить**. Мастер добавит приложение в меню «Пуск» текущего пользователя. Для удаления откройте **Параметры Windows → Приложения → Установленные приложения → Sacred Equalizer**.
+### Установка и удаление
+
+Если плеер уже запущен, закройте его через меню в трее. Запустите `SacredEqualizerSetup.exe`, выберите папку, ярлык на рабочем столе и при желании автозапуск. Нажмите **Установить**.
+
+По умолчанию плеер устанавливается для текущего пользователя. Для `Program Files` и других защищённых папок мастер предложит установку для всех пользователей с подтверждением администратора. Ярлыки и автозапуск в этом случае общие.
+
+Для удаления запустите `Uninstall.exe` из папки плеера или откройте **Параметры Windows → Приложения → Установленные приложения → Sacred Equalizer**. Пресеты, настройки и подключённый профиль Equalizer APO сохранятся.
 
 Чтобы снизить вероятность сбоев со звуком, рекомендуем перезагрузить компьютер перед первым запуском, особенно после изменения аудиодрайверов или эффектов. Мастер не перезагружает Windows автоматически и не меняет аудиодрайверы.
 
@@ -79,7 +89,7 @@
 
 Для сборки нужны Visual Studio 2022 или Build Tools с компонентами разработки классических приложений .NET, MSVC C++ x64, Windows 10/11 SDK и .NET Framework 4.8 Targeting Pack. Запустите `build.cmd` из папки проекта. Скрипт собирает модуль Sacred Master, загружает NAudio из NuGet, проверяет SHA-256 и собирает `bin\Release\SacredEqualizer.exe`. Команда `build.cmd test` перед сборкой запускает тесты плеера и модуля.
 
-Для сборки установщика запустите `build-setup.cmd` из корня проекта. Нужен .NET SDK 9 или новее. Скрипт собирает плеер, загружает WiX 4.0.6 в `bin\tools` и создаёт `SacredEqualizerSetup.exe` в корне проекта. Команда `build-setup.cmd package` упаковывает уже собранный плеер. Интеграционный тест `installer\TestSetup.ps1` выполняйте только на чистой системе: он временно устанавливает приложение для текущего пользователя и затем удаляет его.
+Для сборки установщика запустите `build-setup.cmd` из корня проекта. Нужен .NET SDK 9 или новее. Скрипт собирает плеер, загружает WiX 4.0.6 в `bin\tools` и создаёт `SacredEqualizerSetup.exe` и `Uninstall.exe` в корне проекта. Команда `build-setup.cmd package` упаковывает уже собранный плеер из `bin\Release`. Интеграционный тест `installer\TestSetup.ps1` выполняйте только на чистой системе: он временно устанавливает приложение для текущего пользователя и затем удаляет его.
 
 В плеер встроена библиотека [NAudio 1.10.0](https://www.nuget.org/packages/NAudio/1.10.0) © Mark Heath 2020, [Microsoft Public License (Ms-PL)](https://opensource.org/license/ms-pl/).
 
