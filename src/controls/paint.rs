@@ -1,5 +1,8 @@
 use super::{Control, Options};
-use egui::epaint::{CornerRadiusF32, Mesh, PathStroke, tessellator::{Path, path}};
+use egui::epaint::{
+    CornerRadiusF32, Mesh, PathStroke,
+    tessellator::{Path, path},
+};
 use egui::{Align2, Color32, FontFamily, FontId, Painter, Pos2, Rect, Shape, Vec2, pos2, vec2};
 
 pub(super) const MUTED: Color32 = rgb(0xa1a9ba);
@@ -10,10 +13,14 @@ pub(super) const fn rgb(hex: u32) -> Color32 {
 
 pub(super) fn tint(opts: &Options, i: usize) -> Color32 {
     const TINTS: [u32; 10] = [
-        0x4feac5, 0x47e4dd, 0x4dd9f5, 0x5ccaff, 0x76b1ff,
-        0x889fff, 0xa38aff, 0xb58cff, 0xce8bff, 0xe696ee,
+        0x4feac5, 0x47e4dd, 0x4dd9f5, 0x5ccaff, 0x76b1ff, 0x889fff, 0xa38aff, 0xb58cff, 0xce8bff,
+        0xe696ee,
     ];
-    if opts.theme == 0 { rgb(TINTS[i]) } else { opts.accent() }
+    if opts.theme == 0 {
+        rgb(TINTS[i])
+    } else {
+        opts.accent()
+    }
 }
 
 pub(super) fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
@@ -49,7 +56,9 @@ pub(super) fn label(
 
 // Color the tessellated convex fill, retaining its anti-aliased perimeter.
 pub(super) fn gradient(p: &Painter, area: Rect, radius: f32, top: Color32, bottom: Color32) {
-    if area.height() <= 0. { return; }
+    if area.height() <= 0. {
+        return;
+    }
     let mut mesh = Mesh::default();
     if radius == 0. {
         mesh.add_colored_rect(area, Color32::WHITE);
@@ -76,9 +85,21 @@ pub(super) fn panels(p: &Painter, top: Rect, bottom: Rect, opts: &Options) {
     p.rect_filled(bottom, 14, rgb(0x111318));
     p.rect_filled(rect(73., 411., 905., 1.), 0, rgb(0x252931));
     for db in [12, 0, -12] {
-        p.text(pos2(36., 402. - db as f32 * 6.), Align2::LEFT_TOP, signed(db), font(12., false), MUTED);
+        p.text(
+            pos2(36., 402. - db as f32 * 6.),
+            Align2::LEFT_TOP,
+            signed(db),
+            font(12., false),
+            MUTED,
+        );
     }
-    p.text(pos2(37., 502.), Align2::LEFT_TOP, opts.t("Гц"), font(12., false), MUTED);
+    p.text(
+        pos2(37., 502.),
+        Align2::LEFT_TOP,
+        opts.t("Гц"),
+        font(12., false),
+        MUTED,
+    );
 }
 
 pub(super) struct FaderView<'a> {
@@ -96,7 +117,11 @@ impl FaderView<'_> {
             let y = 411. - self.position * 6.;
             let color = tint(opts, i);
             p.rect_filled(rect(x - 2., 337., 4., 148.), 2, rgb(0x363943));
-            p.rect_filled(rect(x - 2., y.min(411.) - 2., 4., (411. - y).abs() + 4.), 2, color);
+            p.rect_filled(
+                rect(x - 2., y.min(411.) - 2., 4., (411. - y).abs() + 4.),
+                2,
+                color,
+            );
             let thumb = if self.hover { color } else { rgb(0xe1e5ef) };
             p.rect_filled(rect(x - 11., y - 5., 22., 10.), 5, thumb);
             label(p, pos2(x, 510.), self.caption, 13., rgb(0xe7ebf4), true);
@@ -122,12 +147,32 @@ impl FaderView<'_> {
         } else {
             (rgb(0x292c33), rgb(0x43464f))
         };
-        gradient(p, Rect::from_center_size(center, Vec2::splat(86.)), 43., top, rgb(0x0b0c10));
+        gradient(
+            p,
+            Rect::from_center_size(center, Vec2::splat(86.)),
+            43.,
+            top,
+            rgb(0x0b0c10),
+        );
         p.circle_stroke(center, 43., (1., stroke));
-        label(p, pos2(x, 147.), signed(self.display), 28., Color32::WHITE, true);
+        label(
+            p,
+            pos2(x, 147.),
+            signed(self.display),
+            28.,
+            Color32::WHITE,
+            true,
+        );
         label(p, pos2(x, 173.), opts.t("дБ"), 12., rgb(0xbdc2d7), false);
         label(p, pos2(x - 39., 206.), "0", 11., rgb(0xabb0c8), false);
-        label(p, pos2(x + 39., 206.), signed(max), 11., rgb(0xabb0c8), false);
+        label(
+            p,
+            pos2(x + 39., 206.),
+            signed(max),
+            11.,
+            rgb(0xabb0c8),
+            false,
+        );
         label(p, pos2(x, 232.), self.caption, 15., rgb(0xf5f6ff), true);
     }
 }
@@ -137,7 +182,9 @@ fn point(center: Pos2, t: f32) -> Pos2 {
 }
 
 fn arc(p: &Painter, center: Pos2, t: f32, start: Color32, end: Color32) {
-    if t <= 0. { return; }
+    if t <= 0. {
+        return;
+    }
     let segments = (t * 96.).ceil() as usize;
     let points: Vec<_> = (0..=segments)
         .map(|i| point(center, t * i as f32 / segments as f32))
@@ -150,5 +197,8 @@ fn arc(p: &Painter, center: Pos2, t: f32, start: Color32, end: Color32) {
     };
     p.circle_filled(points[0], 2., color(points[0]));
     p.circle_filled(points[segments], 2., color(points[segments]));
-    p.add(Shape::line(points, PathStroke::new_uv(4_f32, move |_, pos| color(pos))));
+    p.add(Shape::line(
+        points,
+        PathStroke::new_uv(4_f32, move |_, pos| color(pos)),
+    ));
 }

@@ -39,7 +39,12 @@ fn render(m: Mix, preamp: i32, controls: bool, old_zero: bool) -> String {
         if m.uses_system_effect() || old_zero {
             let drive = format!("{:.8}", f64::from(m.master) / 48.0);
             let value = drive.trim_end_matches('0').trim_end_matches('.');
-            write!(text, "VSTPlugin: Library SacredMaster{}.dll Drive {value}\r\n", m.drive_version).unwrap();
+            write!(
+                text,
+                "VSTPlugin: Library SacredMaster{}.dll Drive {value}\r\n",
+                m.drive_version
+            )
+            .unwrap();
         }
     } else {
         if m.legacy_bass && m.bass > 0 {
@@ -60,7 +65,11 @@ pub(super) fn decode(data: &[u8]) -> Result<Mix, String> {
         return v1(text, body).ok_or_else(|| UNKNOWN.into());
     };
     let mut mix = Mix::decode(state)?;
-    if let Some(version) = body.lines().next().and_then(|line| line.strip_prefix(DRIVE)) {
+    if let Some(version) = body
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix(DRIVE))
+    {
         mix.drive_version = version.parse().map_err(|_| UNKNOWN)?;
         if !(1..=4).contains(&mix.drive_version) {
             return Err(UNKNOWN.into());
@@ -70,7 +79,9 @@ pub(super) fn decode(data: &[u8]) -> Result<Mix, String> {
         mix.legacy_bass = shelf && mix.bass > 0;
         let preamp = mix.system_preamp();
         let current = text == render(mix, preamp, true, false);
-        let old_zero = mix.drive_version == 4 && mix.enabled && mix.master == 0
+        let old_zero = mix.drive_version == 4
+            && mix.enabled
+            && mix.master == 0
             && text == render(mix, preamp, true, true);
         let uncapped = mix.drive_version == 0 && text == render(mix, mix.preamp(), true, false);
         if current || old_zero || uncapped {
@@ -93,21 +104,36 @@ pub(super) fn decode(data: &[u8]) -> Result<Mix, String> {
 // access to another user's AppData is needed, even in the elevated helper.
 fn v1(text: &str, body: &str) -> Option<Mix> {
     if body == "# Bypass\r\n" {
-        return Some(Mix { enabled: false, ..Mix::default() });
+        return Some(Mix {
+            enabled: false,
+            ..Mix::default()
+        });
     }
     let mut lines = body.strip_prefix(FILTERS)?.lines();
-    let preamp: i32 = lines.next()?.strip_prefix("Preamp: ")?.strip_suffix(" dB")?.parse().ok()?;
+    let preamp: i32 = lines
+        .next()?
+        .strip_prefix("Preamp: ")?
+        .strip_suffix(" dB")?
+        .parse()
+        .ok()?;
     if !(-61..=24).contains(&preamp) {
         return None;
     }
     let mut gains = [0.0; 16];
     if let Some(curve) = lines.next() {
-        for (gain, point) in gains.iter_mut().zip(curve.strip_prefix("GraphicEQ: ")?.split("; ")) {
+        for (gain, point) in gains
+            .iter_mut()
+            .zip(curve.strip_prefix("GraphicEQ: ")?.split("; "))
+        {
             *gain = point.split_once(' ')?.1.parse::<f64>().ok()?;
         }
     }
     for bass in 0..=24 {
-        let mut m = Mix { bass, legacy_bass: bass > 0, ..Mix::default() };
+        let mut m = Mix {
+            bass,
+            legacy_bass: bass > 0,
+            ..Mix::default()
+        };
         let shelf = m;
         for (band, i) in m.bands.iter_mut().zip([1, 3, 6, 9, 10, 11, 12, 13, 14, 15]) {
             *band = (gains[i] - shelf.gain(i)).round() as i32;

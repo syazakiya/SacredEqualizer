@@ -39,7 +39,11 @@ pub(super) struct Analyzer {
 
 impl Default for Analyzer {
     fn default() -> Self {
-        Self { bins: [Bin::default(); 40], last: None, cache: None }
+        Self {
+            bins: [Bin::default(); 40],
+            last: None,
+            cache: None,
+        }
     }
 }
 
@@ -71,7 +75,8 @@ impl Analyzer {
         let step = 600. / count as f32;
         let active = self.bins.iter().any(|bin| bin.peak > 0.015);
         if active || samples.iter().any(|&sample| sample > 0.12) {
-            p.ctx().request_repaint_after(Duration::from_secs_f64(TICK - remainder));
+            p.ctx()
+                .request_repaint_after(Duration::from_secs_f64(TICK - remainder));
         }
         if !active {
             for i in 0..count {
@@ -79,7 +84,11 @@ impl Analyzer {
                 if dots {
                     p.circle_filled(pos2(x, FLOOR - 3.), 1.6, rgb(0xe9eaf2).gamma_multiply(0.48));
                 } else {
-                    p.rect_filled(rect(x - 6., FLOOR - 4., 12., 3.), 1, opts.accent().gamma_multiply(0.48));
+                    p.rect_filled(
+                        rect(x - 6., FLOOR - 4., 12., 3.),
+                        1,
+                        opts.accent().gamma_multiply(0.48),
+                    );
                 }
             }
             return;
@@ -93,18 +102,28 @@ impl Analyzer {
         let mut mesh = Mesh::default();
         for i in 0..count {
             let index = if dots { i / 2 } else { i };
-            let Bin { mut level, mut peak, .. } = self.bins[index];
+            let Bin {
+                mut level,
+                mut peak,
+                ..
+            } = self.bins[index];
             if dots && i % 2 == 1 {
                 let right = self.bins[(index + 1).min(39)];
                 level = (level + right.level) * 0.5;
                 peak = (peak + right.peak) * 0.5;
             }
             let height = (level * ROWS as f32).round_ties_even() as usize;
-            if height == 0 && peak < 0.04 { continue; }
+            if height == 0 && peak < 0.04 {
+                continue;
+            }
             let origin = vec2(240. + step * i as f32, FLOOR);
             append(&mut mesh, &cache.columns[height], origin);
             if !dots && level > 0.48 {
-                append(&mut mesh, &cache.halo, origin - vec2(0., height as f32 * 5.));
+                append(
+                    &mut mesh,
+                    &cache.halo,
+                    origin - vec2(0., height as f32 * 5.),
+                );
             }
             let top = (peak * ROWS as f32).round_ties_even() * 5. + 4.;
             append(&mut mesh, &cache.cap, origin - vec2(0., top));
@@ -138,7 +157,12 @@ impl Columns {
         } else if theme == 0 {
             (rgb(0x8052ff), rgb(0x0ee7fd), rgb(0x60ffe1), rgb(0xff72e5))
         } else {
-            (accent.lerp_to_gamma(Color32::BLACK, 0.6), accent, accent, rgb(0xfff6fd))
+            (
+                accent.lerp_to_gamma(Color32::BLACK, 0.6),
+                accent,
+                accent,
+                rgb(0xfff6fd),
+            )
         };
         let mut path = Path::default();
         let mut row = |mesh: &mut Mesh, y, height, radius, color| {
@@ -147,7 +171,12 @@ impl Columns {
                 path.add_circle(pos2(3.75, y), radius);
             } else {
                 let r = rect(1.3, y, 12.4, height);
-                path.add_line_loop(&[r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()]);
+                path.add_line_loop(&[
+                    r.left_top(),
+                    r.right_top(),
+                    r.right_bottom(),
+                    r.left_bottom(),
+                ]);
             }
             path.fill(1. / scale, color, mesh);
         };
@@ -169,7 +198,9 @@ impl Columns {
                 } else {
                     high.lerp_to_gamma(Color32::WHITE, (t - 0.72) / 0.28)
                 };
-                if j + 1 == height { color = color.lerp_to_gamma(Color32::WHITE, 0.48); }
+                if j + 1 == height {
+                    color = color.lerp_to_gamma(Color32::WHITE, 0.48);
+                }
                 let radius = (1.18 + (height - j) as f32 * 0.25).min(2.28);
                 let y = -5. * j as f32 - if dots { 3. } else { 4.6 };
                 row(&mut mesh, y, 3.1, radius, color);
@@ -192,15 +223,27 @@ impl Columns {
         halo.colored_vertex(center, mid.gamma_multiply_u8(95));
         for i in 0..=32 {
             let angle = i as f32 * std::f32::consts::TAU / 32.;
-            halo.colored_vertex(center + Vec2::angled(angle) * vec2(24., 16.), Color32::TRANSPARENT);
-            if i > 0 { halo.add_triangle(0, i, i + 1); }
+            halo.colored_vertex(
+                center + Vec2::angled(angle) * vec2(24., 16.),
+                Color32::TRANSPARENT,
+            );
+            if i > 0 {
+                halo.add_triangle(0, i, i + 1);
+            }
         }
-        Self { key, columns, halo, cap }
+        Self {
+            key,
+            columns,
+            halo,
+            cap,
+        }
     }
 }
 
 fn graph(p: &Painter, opts: &Options, mix: Mix) {
-    const HZ: [&str; 10] = ["31", "63", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"];
+    const HZ: [&str; 10] = [
+        "31", "63", "125", "250", "500", "1k", "2k", "4k", "8k", "16k",
+    ];
     let ceiling = ((mix.peak() / 12.).ceil() * 12.).max(12.);
     let y = |v: f64| 103. + (120. * (ceiling - v) / (ceiling + 12.)) as f32;
     let grid = rgb(0x252931);
@@ -209,7 +252,14 @@ fn graph(p: &Painter, opts: &Options, mix: Mix) {
         let line = if value == 0. { rgb(0x414752) } else { grid };
         let row = y(value);
         p.line_segment([pos2(274., row), pos2(824., row)], (1., line));
-        label(p, pos2(255., row), signed(value as i32), 10., rgb(0x9ba3b6), false);
+        label(
+            p,
+            pos2(255., row),
+            signed(value as i32),
+            10.,
+            rgb(0x9ba3b6),
+            false,
+        );
     }
     for (i, caption) in HZ.into_iter().enumerate() {
         let x = 274. + 55. * i as f32;
@@ -239,7 +289,9 @@ mod tests {
         }
         bin.tick(0.);
         assert_eq!(bin.peak, 0.72 - 0.035);
-        for _ in 0..40 { bin.tick(0.12); }
+        for _ in 0..40 {
+            bin.tick(0.12);
+        }
         assert!(bin.peak < 0.015);
     }
 }

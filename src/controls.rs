@@ -95,7 +95,11 @@ impl Controls {
             opts,
             rect(1003., 358., 40., 40.),
             "\u{e7e8}",
-            opts.t(if mix.enabled { "Выключить обработку" } else { "Включить обработку" }),
+            opts.t(if mix.enabled {
+                "Выключить обработку"
+            } else {
+                "Включить обработку"
+            }),
             if mix.enabled { opts.accent() } else { MUTED },
         ) {
             next.enabled = !mix.enabled;
@@ -117,7 +121,12 @@ fn master_subtitle(ui: &Ui, opts: &Options, mix: Mix, text: &str) -> bool {
     if text.is_empty() {
         let reserve = mix.reserve();
         if mix.enabled && reserve > 0 {
-            let label = format!("{} {} {}", opts.t("Компенсация:"), signed(-reserve), opts.t("дБ"));
+            let label = format!(
+                "{} {} {}",
+                opts.t("Компенсация:"),
+                signed(-reserve),
+                opts.t("дБ")
+            );
             paint::label(ui.painter(), pos2(948., 258.), label, 11., MUTED, false);
         }
         return false;
@@ -138,18 +147,32 @@ fn master_subtitle(ui: &Ui, opts: &Options, mix: Mix, text: &str) -> bool {
         let on = mix.enabled && mix.drive_version != 0 && mix.master > 0;
         (tip, if on { opts.accent() } else { rgb(0xeff1f6) })
     };
-    button(ui, opts, rect(845., 247., 206., 29.), text, opts.t(tip), color)
+    button(
+        ui,
+        opts,
+        rect(845., 247., 206., 29.),
+        text,
+        opts.t(tip),
+        color,
+    )
 }
 
 fn button(ui: &Ui, opts: &Options, area: Rect, text: &str, tip: &str, color: Color32) -> bool {
     let id = ui.id().with(("eq-button", area.top() as i32));
-    let response = ui.interact(area, id, Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+    let response = ui
+        .interact(area, id, Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, response.enabled(), tip));
     let mut zoom = 1.;
     if !opts.reduce_motion {
-        let animate = |key, on| ui.ctx().animate_bool_with_time_and_easing(
-            id.with(key), on, 0.13, egui::emath::easing::cubic_out,
-        );
+        let animate = |key, on| {
+            ui.ctx().animate_bool_with_time_and_easing(
+                id.with(key),
+                on,
+                0.13,
+                egui::emath::easing::cubic_out,
+            )
+        };
         zoom += 0.055 * animate("hover", response.hovered() || response.has_focus());
         zoom -= 0.115 * animate("press", response.is_pointer_button_down_on());
     }
@@ -158,7 +181,13 @@ fn button(ui: &Ui, opts: &Options, area: Rect, text: &str, tip: &str, color: Col
     } else {
         FontId::new(12. * zoom, FontFamily::Name("bold".into()))
     };
-    ui.painter().text(area.center(), egui::Align2::CENTER_CENTER, text, font, color);
+    ui.painter().text(
+        area.center(),
+        egui::Align2::CENTER_CENTER,
+        text,
+        font,
+        color,
+    );
     response.on_hover_text(tip).clicked()
 }
 
@@ -216,7 +245,11 @@ impl Drag {
             }
             self.horizontal = Some(movement.x.abs() > movement.y.abs());
         }
-        let delta = if self.horizontal == Some(true) { movement.x } else { -movement.y };
+        let delta = if self.horizontal == Some(true) {
+            movement.x
+        } else {
+            -movement.y
+        };
         let mut distance = match speed {
             0 => 8.,
             1 => 5.,
@@ -256,12 +289,26 @@ impl Fader {
         } else {
             self.level(ui.painter(), value, opts.reduce_motion)
         };
-        let display = if self.drag.is_some() { position.round_ties_even() as i32 } else { edit.unwrap_or(value) };
+        let display = if self.drag.is_some() {
+            position.round_ties_even() as i32
+        } else {
+            edit.unwrap_or(value)
+        };
         response.widget_info(|| WidgetInfo::slider(response.enabled(), display as f64, &caption));
-        let view = paint::FaderView { kind, caption: &caption, position, display, hover };
+        let view = paint::FaderView {
+            kind,
+            caption: &caption,
+            position,
+            display,
+            hover,
+        };
         view.paint(ui.painter(), opts);
 
-        let cursor = if kind == Control::Master { CursorIcon::Move } else { CursorIcon::ResizeVertical };
+        let cursor = if kind == Control::Master {
+            CursorIcon::Move
+        } else {
+            CursorIcon::ResizeVertical
+        };
         let response = response.on_hover_and_drag_cursor(cursor);
         if response.hovered() && self.drag.is_none() {
             let hint = opts.t(if kind == Control::Master {
@@ -291,18 +338,31 @@ impl Fader {
             r.request_focus();
         }
         if r.has_focus() {
-            ctx.memory_mut(|mem| mem.set_focus_lock_filter(r.id, EventFilter {
-                horizontal_arrows: true,
-                vertical_arrows: true,
-                ..Default::default()
-            }));
+            ctx.memory_mut(|mem| {
+                mem.set_focus_lock_filter(
+                    r.id,
+                    EventFilter {
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        ..Default::default()
+                    },
+                )
+            });
         }
         // egui counts consecutive clicks globally. A quick jump to a
         // neighboring band is a new adjustment, not a reset.
-        let reset = clicked && (r.double_clicked() || r.triple_clicked())
-            && self.last_click.zip(r.interact_pointer_pos()).is_some_and(|(a, b)| a.distance(b) < 5.);
+        let reset = clicked
+            && (r.double_clicked() || r.triple_clicked())
+            && self
+                .last_click
+                .zip(r.interact_pointer_pos())
+                .is_some_and(|(a, b)| a.distance(b) < 5.);
         if clicked {
-            self.last_click = if reset { None } else { r.interact_pointer_pos() };
+            self.last_click = if reset {
+                None
+            } else {
+                r.interact_pointer_pos()
+            };
         } else if r.dragged() {
             self.last_click = None;
         }
@@ -311,7 +371,9 @@ impl Fader {
             return (value != 0).then_some(0);
         }
 
-        if (pressed || clicked && self.drag.is_none()) && let Some(pos) = r.interact_pointer_pos() {
+        if (pressed || clicked && self.drag.is_none())
+            && let Some(pos) = r.interact_pointer_pos()
+        {
             self.drag = Some(Drag {
                 last: ctx.input(|i| i.pointer.press_origin()).unwrap_or(pos),
                 horizontal: (kind != Control::Master).then_some(false),
@@ -345,15 +407,26 @@ impl Fader {
 
         let target = if let Some(drag) = &mut self.drag {
             let (released, down, fine) = ctx.input(|i| {
-                (i.pointer.primary_released(), i.pointer.primary_down(), i.modifiers.shift)
+                (
+                    i.pointer.primary_released(),
+                    i.pointer.primary_down(),
+                    i.modifiers.shift,
+                )
             });
             // A quick press/release may move beyond egui's click threshold
             // before it reports a drag. Keep the final captured position.
-            if let Some(pos) = r.interact_pointer_pos().or_else(|| ctx.input(|i| i.pointer.interact_pos())) {
+            if let Some(pos) = r
+                .interact_pointer_pos()
+                .or_else(|| ctx.input(|i| i.pointer.interact_pos()))
+            {
                 drag.update(kind, pos, opts.speed, fine);
             }
             if zero || steps != 0 {
-                drag.position = if zero { 0. } else { kind.limit(drag.position + steps as f32) };
+                drag.position = if zero {
+                    0.
+                } else {
+                    kind.limit(drag.position + steps as f32)
+                };
             }
             if !released {
                 if !down || !r.is_pointer_button_down_on() {
@@ -383,7 +456,10 @@ impl Fader {
         };
         let mut t = ((now - self.changed) / 0.22).clamp(0., 1.) as f32;
         if previous != value {
-            self.from = egui::lerp(self.from..=previous as f32, egui::emath::easing::cubic_out(t));
+            self.from = egui::lerp(
+                self.from..=previous as f32,
+                egui::emath::easing::cubic_out(t),
+            );
             self.changed = now;
             t = 0.;
         }
@@ -403,7 +479,11 @@ mod tests {
     #[test]
     fn master_locks_one_axis_and_spans_the_full_range_at_each_speed() {
         for (speed, travel) in [288., 180., 108.].into_iter().enumerate() {
-            let mut drag = Drag { last: Pos2::ZERO, horizontal: None, position: 0. };
+            let mut drag = Drag {
+                last: Pos2::ZERO,
+                horizontal: None,
+                position: 0.,
+            };
             drag.update(Control::Master, pos2(1., -1.), speed, false);
             assert_eq!(drag.horizontal, None);
             drag.update(Control::Master, pos2(24., 0.), speed, true);

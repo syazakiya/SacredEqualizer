@@ -2,8 +2,15 @@
 //! connect or disconnect changes config.txt. The caller verifies the installed
 //! Sacred Master 4 DLL before every apply that uses the effect.
 use crate::mix::Mix;
-use std::{ffi::OsString, path::{Path, PathBuf}, sync::Mutex};
-use winreg::{RegKey, enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY}};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
+use winreg::{
+    RegKey,
+    enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY},
+};
 
 mod config;
 mod files;
@@ -20,12 +27,20 @@ static WRITER: Mutex<()> = Mutex::new(());
 pub fn config_dir() -> Option<PathBuf> {
     let machine = RegKey::predef(HKEY_LOCAL_MACHINE);
     for view in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
-        let Ok(key) = machine.open_subkey_with_flags(r"SOFTWARE\EqualizerAPO", KEY_READ | view) else {
+        let Ok(key) = machine.open_subkey_with_flags(r"SOFTWARE\EqualizerAPO", KEY_READ | view)
+        else {
             continue;
         };
         let get = |name: &str| key.get_value::<OsString, _>(name).ok().map(PathBuf::from);
-        let paths = [get("ConfigPath"), get("InstallPath").map(|root| root.join("config"))];
-        if let Some(dir) = paths.into_iter().flatten().find(|dir| dir.is_absolute() && dir.join(CONFIG).is_file()) {
+        let paths = [
+            get("ConfigPath"),
+            get("InstallPath").map(|root| root.join("config")),
+        ];
+        if let Some(dir) = paths
+            .into_iter()
+            .flatten()
+            .find(|dir| dir.is_absolute() && dir.join(CONFIG).is_file())
+        {
             return Some(dir);
         }
     }
@@ -43,7 +58,8 @@ pub struct Apo {
 impl Apo {
     fn inspect(dir: &Path) -> Result<(Self, Config), String> {
         let dir = files::directory(dir)?;
-        let config = files::read(&dir.join(CONFIG))?.ok_or("Equalizer APO: config.txt не найден.")?;
+        let config =
+            files::read(&dir.join(CONFIG))?.ok_or("Equalizer APO: config.txt не найден.")?;
         let parsed = Config::parse(&config)?;
         let linked = parsed.linked();
         let (profile, current) = match files::read(&dir.join(PROFILE))? {
@@ -51,10 +67,23 @@ impl Apo {
                 let mix = profile::decode(&bytes)?;
                 (bytes, mix)
             }
-            None if linked => return Err("В config.txt есть подключение, но SacredEqualizer.txt не найден.".into()),
+            None if linked => {
+                return Err(
+                    "В config.txt есть подключение, но SacredEqualizer.txt не найден.".into(),
+                );
+            }
             None => (Vec::new(), Mix::default()),
         };
-        Ok((Self { dir, config, profile, current, linked }, parsed))
+        Ok((
+            Self {
+                dir,
+                config,
+                profile,
+                current,
+                linked,
+            },
+            parsed,
+        ))
     }
 
     /// Returns None for an installed but unlinked APO (including a clean install).
@@ -70,7 +99,10 @@ impl Apo {
         let (mut apo, parsed) = Self::inspect(dir)?;
         if apo.linked {
             if apo.needs_reset() {
-                return Err("Обнаружен подключённый профиль с усилением. Проверьте подключение заново.".into());
+                return Err(
+                    "Обнаружен подключённый профиль с усилением. Проверьте подключение заново."
+                        .into(),
+                );
             }
             return Ok(apo);
         }
@@ -110,9 +142,11 @@ impl Apo {
             return false;
         }
         let expected = format!("Preamp: {} dB\r", self.current.system_preamp());
-        self.current.master != 0 || self.profile.split(|&b| b == b'\n').any(|line| {
-            line.starts_with(b"VSTPlugin:") || (line.starts_with(b"Preamp:") && line != expected.as_bytes())
-        })
+        self.current.master != 0
+            || self.profile.split(|&b| b == b'\n').any(|line| {
+                line.starts_with(b"VSTPlugin:")
+                    || (line.starts_with(b"Preamp:") && line != expected.as_bytes())
+            })
     }
 
     pub fn apply(&mut self, mix: Mix) -> Result<(), String> {
@@ -123,14 +157,19 @@ impl Apo {
         let profile = profile::encode(mix)?;
         let dir = files::directory(&self.dir)?;
         let _config = files::verify(&dir.join(CONFIG), Some(&self.config), false)?;
-        files::write(&dir.join(PROFILE), Some(&self.profile), &profile)?;
+        let target = dir.join(PROFILE);
+        files::write(&target, Some(&self.profile), &profile)?;
         self.profile = profile;
         self.current = mix;
         Ok(())
     }
 
     pub fn bypass(&mut self) -> Result<(), String> {
-        self.apply(Mix { enabled: false, master: 0, ..self.current })
+        self.apply(Mix {
+            enabled: false,
+            master: 0,
+            ..self.current
+        })
     }
 
     pub fn disconnect(&mut self) -> Result<(), String> {

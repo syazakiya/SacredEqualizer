@@ -32,7 +32,11 @@ impl Encoding {
                 if !rest.is_empty() {
                     return Err(ENCODING.into());
                 }
-                let read = if le { u16::from_le_bytes } else { u16::from_be_bytes };
+                let read = if le {
+                    u16::from_le_bytes
+                } else {
+                    u16::from_be_bytes
+                };
                 String::from_utf16(&words.iter().copied().map(read).collect::<Vec<_>>())
                     .map_err(|_| ENCODING)?
             }
@@ -41,12 +45,25 @@ impl Encoding {
                 if !rest.is_empty() {
                     return Err(ENCODING.into());
                 }
-                let read = if le { u32::from_le_bytes } else { u32::from_be_bytes };
-                words.iter().copied().map(read).map(char::from_u32)
-                    .collect::<Option<String>>().ok_or(ENCODING)?
+                let read = if le {
+                    u32::from_le_bytes
+                } else {
+                    u32::from_be_bytes
+                };
+                words
+                    .iter()
+                    .copied()
+                    .map(read)
+                    .map(char::from_u32)
+                    .collect::<Option<String>>()
+                    .ok_or(ENCODING)?
             }
         };
-        if text.strip_prefix('\u{feff}').unwrap_or(&text).contains(['\0', '\u{feff}']) {
+        if text
+            .strip_prefix('\u{feff}')
+            .unwrap_or(&text)
+            .contains(['\0', '\u{feff}'])
+        {
             return Err(ENCODING.into());
         }
         Ok((encoding, text))
@@ -55,22 +72,36 @@ impl Encoding {
     fn encode(self, text: String) -> Vec<u8> {
         match self {
             Self::Utf8 => text.into_bytes(),
-            Self::Utf16(le) => text.encode_utf16().flat_map(|w| if le { w.to_le_bytes() } else { w.to_be_bytes() }).collect(),
-            Self::Utf32(le) => text.chars().map(u32::from).flat_map(|w| if le { w.to_le_bytes() } else { w.to_be_bytes() }).collect(),
+            Self::Utf16(le) => text
+                .encode_utf16()
+                .flat_map(|w| if le { w.to_le_bytes() } else { w.to_be_bytes() })
+                .collect(),
+            Self::Utf32(le) => text
+                .chars()
+                .map(u32::from)
+                .flat_map(|w| if le { w.to_le_bytes() } else { w.to_be_bytes() })
+                .collect(),
         }
     }
 }
 
 fn refers_to_profile(line: &str) -> bool {
-    let Some((command, arg)) = line.split_once(':') else { return false };
+    let Some((command, arg)) = line.split_once(':') else {
+        return false;
+    };
     if !command.trim().eq_ignore_ascii_case("Include") {
         return false;
     }
     // Also catch quoted, absolute and .\relative paths, comments and Win32
     // trailing dots. A similarly named file in a subfolder is ambiguous too.
     let profile = |path: &str| {
-        let name = path.trim().trim_matches('"').rsplit(['/', '\\', ':'])
-            .next().unwrap_or_default().trim_end_matches([' ', '.']);
+        let name = path
+            .trim()
+            .trim_matches('"')
+            .rsplit(['/', '\\', ':'])
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches([' ', '.']);
         let lower = name.to_ascii_lowercase();
         name.eq_ignore_ascii_case(super::PROFILE)
             || (lower.starts_with("sacred~") && lower.ends_with(".txt"))
@@ -81,7 +112,11 @@ fn refers_to_profile(line: &str) -> bool {
 fn line(text: &str) -> (&str, &str) {
     let end = text.find(['\r', '\n']).unwrap_or(text.len());
     let tail = &text[end..];
-    let len = if tail.starts_with("\r\n") { 2 } else { usize::from(!tail.is_empty()) };
+    let len = if tail.starts_with("\r\n") {
+        2
+    } else {
+        usize::from(!tail.is_empty())
+    };
     (&text[..end], &tail[..len])
 }
 
@@ -116,12 +151,19 @@ impl Config {
                 }
                 block = Some(start..pos);
             } else if refers_to_profile(command)
-                || command.trim_start().get(..MARKER.len()).is_some_and(|s| s.eq_ignore_ascii_case(MARKER))
+                || command
+                    .trim_start()
+                    .get(..MARKER.len())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(MARKER))
             {
                 return Err(CONFLICT.into());
             }
         }
-        Ok(Self { encoding, text, block })
+        Ok(Self {
+            encoding,
+            text,
+            block,
+        })
     }
 
     pub fn linked(&self) -> bool {
@@ -133,7 +175,11 @@ impl Config {
             self.text.replace_range(block, "");
         } else {
             let text = self.text.trim_start_matches('\u{feff}');
-            let newline = match line(text).1 { "\n" => "\n", "\r" => "\r", _ => "\r\n" };
+            let newline = match line(text).1 {
+                "\n" => "\n",
+                "\r" => "\r",
+                _ => "\r\n",
+            };
             let needs_break = !text.is_empty() && !text.ends_with(['\n', '\r']);
             if needs_break {
                 self.text.push_str(newline);
