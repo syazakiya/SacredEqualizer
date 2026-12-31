@@ -1,0 +1,276 @@
+//! The GUI runs asInvoker. Only the verified installer and fixed-path plugin
+//! copy request elevation. Never accept a plugin payload or path on the CLI.
+use crate::settings::Options;
+use sha2::{Digest, Sha256};
+use std::{
+    ffi::{OsStr, OsString},
+    fs,
+    io::{self, Write},
+    os::windows::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::MetadataExt,
+        process::CommandExt,
+    },
+    path::{Path, PathBuf},
+    process::Command,
+    ptr::{null, null_mut},
+};
+use windows_sys::{
+    Win32::{
+        Foundation::*,
+        System::{Com::CoTaskMemFree, Threading::*},
+        UI::{Shell::*, WindowsAndMessaging::*},
+    },
+    core::{GUID, w},
+};
+use winreg::{RegKey, enums::HKEY_LOCAL_MACHINE};
+
+const MODULE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/SacredMaster4.dll"));
+pub const INSTALL_MODULE: &str = "--install-master-module";
+const INSTALL_URL: &str =
+    "https://downloads.sourceforge.net/project/equalizerapo/1.4.2/EqualizerAPO-x64-1.4.2.exe";
+const INSTALL_HASH: &str = "7403BE7427BBE1936A40DDED082829B6E217FC4F5990FEE5CBA501F0AE055AFA";
+pub const TITLE: &str = "Sacred Equalizer 2.1.11 · Rust";
+
+fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
+    s.as_ref().encode_wide().chain(Some(0)).collect()
+}
+fn known(id: &GUID) -> io::Result<PathBuf> {
+    let mut p = null_mut();
+    unsafe {
+        if SHGetKnownFolderPath(id, 0, null_mut(), &mut p) < 0 {
+            return Err(io::Error::other("Windows folder unavailable"));
+        }
+        let mut n = 0;
+        while *p.add(n) != 0 {
+            n += 1;
+        }
+        let path = OsString::from_wide(std::slice::from_raw_parts(p, n)).into();
+        CoTaskMemFree(p.cast());
+        Ok(path)
+    }
+}
+pub fn animations() -> bool {
+    let mut yes = 1i32;
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            (&mut yes as *mut i32).cast(),
+            0,
+        );
+    }
+    yes != 0
+}
+pub fn icons() -> io::Result<Vec<u8>> {
+    fs::read(known(&FOLDERID_Fonts)?.join("segmdl2.ttf"))
+}
+
+pub fn window_size() -> egui::Vec2 {
+    use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
+    let mut work = RECT::default();
+    let size = crate::art::SIZE;
+    unsafe {
+        if SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut work as *mut RECT).cast(), 0) == 0 {
+            return size;
+        }
+        let scale = GetDpiForSystem().max(96) as f32 / 96.;
+        let width = (work.right - work.left) as f32 / scale;
+        let height = (work.bottom - work.top) as f32 / scale;
+        size * ((width - 24.) / size.x)
+            .min((height - 24.) / size.y)
+            .clamp(0.25, 1.)
+    }
+}
+
+pub struct Instance(HANDLE);
+impl Drop for Instance {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+pub fn single_instance() -> Option<[Instance; 2]> {
+    fn claim(name: &str) -> Option<Instance> {
+        unsafe {
+            let h = CreateMutexW(null(), 0, wide(name).as_ptr());
+            if h.is_null() {
+                return None;
+            }
+            let instance = Instance(h);
+            (GetLastError() != ERROR_ALREADY_EXISTS).then_some(instance)
+        }
+    }
+    if let Some(one) = claim(r"Local\SacredEqualizer.v1")
+        && let Some(two) = claim(r"Local\SacredEqualizer.Player")
+    {
+        return Some([one, two]);
+    }
+    unsafe {
+        let window = FindWindowW(null(), wide(TITLE).as_ptr());
+        if !window.is_null() {
+            ShowWindow(window, SW_RESTORE);
+            SetForegroundWindow(window);
+        } else {
+            MessageBoxW(
+                null_mut(),
+                w!("Закройте прежнюю версию Sacred Equalizer."),
+                w!("Sacred Equalizer"),
+                MB_ICONINFORMATION,
+            );
+        }
+    }
+    None
+}
+
+pub fn open(target: impl AsRef<OsStr>) -> Result<(), String> {
+    let result = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            w!("open"),
+            wide(target).as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    } as isize;
+    if result <= 32 {
+        Err(format!("Windows Shell: {result}"))
+    } else {
+        Ok(())
+    }
+}
+fn run_elevated(exe: &Path, argument: &str) -> io::Result<()> {
+    let exe = wide(exe);
+    let args = wide(argument);
+    let system = wide(known(&FOLDERID_System)?);
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+        lpFile: exe.as_ptr(),
+        lpVerb: w!("runas"),
+        lpParameters: args.as_ptr(),
+        lpDirectory: system.as_ptr(),
+        nShow: SW_SHOWNORMAL,
+        ..Default::default()
+    };
+    unsafe {
+        if ShellExecuteExW(&mut info) == 0 || info.hProcess.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let mut exit = 0;
+        let success = WaitForSingleObject(info.hProcess, INFINITE) == WAIT_OBJECT_0
+            && GetExitCodeProcess(info.hProcess, &mut exit) != 0;
+        CloseHandle(info.hProcess);
+        if !success || exit != 0 {
+            return Err(io::Error::other(format!("Setup: {exit}")));
+        }
+    }
+    Ok(())
+}
+fn install_root() -> io::Result<PathBuf> {
+    let key = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(r"SOFTWARE\EqualizerAPO")?;
+    let dir: OsString = key.get_value("InstallPath")?;
+    Ok(PathBuf::from(dir))
+}
+pub fn device_selector() -> Result<(), String> {
+    let root = install_root().map_err(|e| e.to_string())?;
+    ["DeviceSelector.exe", "Configurator.exe"]
+        .iter()
+        .map(|n| root.join(n))
+        .find(|p| p.is_file())
+        .map(open)
+        .unwrap_or_else(|| Err("Device Selector.exe".into()))
+}
+fn ordinary(p: &Path) -> bool {
+    p.symlink_metadata()
+        .is_ok_and(|m| m.file_attributes() & 0x400 == 0)
+}
+fn destination() -> io::Result<PathBuf> {
+    let root = known(&FOLDERID_ProgramFiles)?.join("EqualizerAPO");
+    let folder = root.join("VSTPlugins");
+    if root != install_root()?
+        || !ordinary(&root)
+        || !ordinary(&folder)
+        || !root.join("EqualizerAPO.dll").is_file()
+    {
+        return Err(io::Error::other(
+            "Sacred Master: Equalizer APO x64 → Program Files\\EqualizerAPO\\VSTPlugins",
+        ));
+    }
+    Ok(folder.join("SacredMaster4.dll"))
+}
+pub fn module_ready() -> bool {
+    destination().is_ok_and(|p| {
+        ordinary(&p)
+            && p.metadata().is_ok_and(|m| m.len() == MODULE.len() as u64)
+            && fs::read(p).is_ok_and(|d| d == MODULE)
+    })
+}
+pub fn install_module() -> io::Result<()> {
+    let path = destination()?;
+    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+    tmp.write_all(MODULE)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist_noclobber(path)?;
+    Ok(())
+}
+pub fn enable_module(opts: Options) -> Result<(), String> {
+    if module_ready() {
+        return Ok(());
+    }
+    if destination().map_err(|e| e.to_string())?.exists() {
+        return Err(opts.t("В VSTPlugins уже есть другой SacredMaster4.dll. Проверьте файл и переместите его перед повторной установкой.").into());
+    }
+    std::env::current_exe()
+        .and_then(|exe| run_elevated(&exe, INSTALL_MODULE))
+        .map_err(|e| e.to_string())?;
+    if module_ready() {
+        Ok(())
+    } else {
+        Err(opts
+            .t("Модуль Sacred Master недоступен. Подключите его заново или отключите усилитель.")
+            .into())
+    }
+}
+
+pub fn install_apo() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("EqualizerAPO-x64-1.4.2.exe");
+    let status = Command::new(known(&FOLDERID_System)?.join("curl.exe"))
+        .creation_flags(CREATE_NO_WINDOW)
+        .args([
+            "-q",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--max-time",
+            "120",
+            "--max-filesize",
+            "13000000",
+            "-fsSL",
+            INSTALL_URL,
+            "-o",
+        ])
+        .arg(&file)
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::other(
+            "Equalizer APO 1.4.2: downloads.sourceforge.net",
+        ));
+    }
+    // Keep the verified file open without write/delete sharing through launch.
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut input = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&file)?;
+    let mut hash = Sha256::new();
+    io::copy(&mut input, &mut hash)?;
+    if format!("{:X}", hash.finalize()) != INSTALL_HASH {
+        return Err(io::Error::other("Equalizer APO: SHA-256 mismatch"));
+    }
+    run_elevated(&file, "")
+}
