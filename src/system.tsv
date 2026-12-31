@@ -1,0 +1,28 @@
+EQ Windows  ›	Windows EQ  ›	EQ de Windows  ›	Windows-EQ  ›	EQ Windows  ›	EQ do Windows  ›
+Установить Equalizer APO	Install Equalizer APO	Instalar Equalizer APO	Equalizer APO installieren	Installer Equalizer APO	Instalar Equalizer APO
+Скачать и запустить установщик?	Download and run the installer?	¿Descargar y ejecutar el instalador?	Installer herunterladen und starten?	Télécharger et lancer le programme ?	Baixar e executar o instalador?
+Устройства воспроизведения	Playback devices	Dispositivos de reproducción	Wiedergabegeräte	Périphériques de lecture	Dispositivos de reprodução
+Проверить подключение	Refresh connection	Comprobar conexión	Verbindung prüfen	Vérifier la connexion	Verificar conexão
+Подключить профиль	Connect profile	Conectar perfil	Profil verbinden	Connecter le profil	Conectar perfil
+Отключить профиль	Disconnect profile	Desconectar perfil	Profil trennen	Déconnecter le profil	Desconectar perfil
+Профиль подключён	Profile connected	Perfil conectado	Profil verbunden	Profil connecté	Perfil conectado
+Профиль не подключён	Profile not connected	Perfil sin conectar	Profil nicht verbunden	Profil non connecté	Perfil desconectado
+Equalizer APO не найден	Equalizer APO not found	No se encontró Equalizer APO	Equalizer APO nicht gefunden	Equalizer APO introuvable	Equalizer APO não encontrado
+Убавьте громкость и поставьте музыку на паузу.	Lower the volume and pause playback.	Baja el volumen y pausa la música.	Lautstärke senken und Musik pausieren.	Baissez le volume et mettez en pause.	Reduza o volume e pause a música.
+Выберите наушники или колонки в Device Selector. Перезагрузите ПК, если потребуется.	Select your headphones or speakers in Device Selector. Restart Windows if prompted.	Elige tus auriculares o altavoces en Device Selector. Reinicia si es necesario.	Kopfhörer oder Lautsprecher in Device Selector wählen. Bei Bedarf neu starten.	Sélectionnez un casque ou des enceintes dans Device Selector. Redémarrez si nécessaire.	Escolha fones ou alto-falantes no Device Selector. Reinicie se solicitado.
+Подключите профиль для обработки звука всех приложений на выбранных выходах. Проверьте, что в Windows включены улучшения звука.	Connect the profile to process all apps on the selected outputs. Make sure audio enhancements are enabled in Windows.	Conecta el perfil para todas las aplicaciones. Activa las mejoras de audio de Windows.	Profil für alle Apps verbinden. Audioverbesserungen in Windows aktivieren.	Connectez le profil pour toutes les applications. Activez les améliorations audio Windows.	Conecte o perfil para todos os aplicativos. Ative os aprimoramentos de áudio do Windows.
+Сохранится резервная копия config.txt. Общее усиление начнётся с 0 дБ.	A backup of config.txt will be saved. Master gain will start at 0 dB.	Se guardará una copia de config.txt. La ganancia empezará en 0 dB.	config.txt wird gesichert. Verstärkung beginnt bei 0 dB.	Une copie de config.txt sera conservée. Le gain démarrera à 0 dB.	Um backup de config.txt será salvo. O ganho começará em 0 dB.
+Вернуться к обработке локальных файлов? Остальные фильтры APO сохранятся.	Return to local EQ? Other APO filters will be preserved.	¿Volver al EQ local? Se conservarán los otros filtros.	Zum lokalen EQ zurückkehren? Andere Filter bleiben erhalten.	Revenir à l’EQ local ? Les autres filtres seront conservés.	Voltar ao EQ local? Outros filtros serão mantidos.
+Требуется подтверждение администратора.	Administrator approval is required.	Necesita permisos de administrador.	Administratorrechte sind erforderlich.	Approbation administrateur requise.	Requer aprovação do administrador.
+Повторить	Retry	Reintentar	Erneut versuchen	Réessayer	Tentar novamente
+Выйти	Quit	Salir	Beenden	Quitter	Sair
+Релизы оригинального проекта	Original project releases	Versiones originales	Originalversionen	Versions originales	Versões originais
+Виртуальное устройство	Virtual device	Dispositivo virtual	Virtuelles Gerät	Périphérique virtuel	Dispositivo virtual
+Вход	Input	Entrada	Eingang	Entrée	Entrada
+Выход	Output	Salida	Ausgang	Sortie	Saída
+Остановить	Stop	Detener	Stoppen	Arrêter	Parar
+Обновить список	Refresh devices	Actualizar dispositivos	Geräte aktualisieren	Actualiser les appareils	Atualizar dispositivos
+В микшере Windows выберите CABLE Input как выход для Яндекс Музыки. Здесь укажите CABLE Output и свои наушники. Установите на обоих устройствах стерео, 48 000 Гц.	In Windows Volume mixer, select CABLE Input for your music app. Here select CABLE Output and your headphones. Set both devices to stereo, 48,000 Hz.	En el mezclador de Windows elige CABLE Input para música. Aquí selecciona CABLE Output y tus auriculares. Usa estéreo, 48 000 Hz en ambos.	Im Windows-Mixer CABLE Input für Musik einstellen. Hier CABLE Output und Kopfhörer wählen. Beide auf Stereo, 48 000 Hz stellen.	Choisissez CABLE Input dans le mélangeur Windows. Ici, sélectionnez CABLE Output et le casque. Réglez les deux sur stéréo 48 000 Hz.	No mixer do Windows selecione CABLE Input para música. Aqui selecione CABLE Output e os fones. Use estéreo, 48 000 Hz nos dois.
+Сначала отключите профиль APO.	Disconnect the APO profile first.	Desconecta el perfil APO primero.	Zuerst APO-Profil trennen.	Déconnectez le profil APO.	Desconecte o perfil APO primeiro.
+После выхода из плеера верните обычный выход в микшере Windows.	After quitting the player, switch the app back to its usual output in Windows Volume mixer.	Al salir, restaura la salida normal en el mezclador de Windows.	Nach dem Beenden den üblichen Ausgang im Windows-Mixer wählen.	En quittant, restaurez la sortie dans le mélangeur Windows.	Ao sair restaure a saída no mixer do Windows.
+Микшер Windows	Windows Volume mixer	Mezclador de Windows	Windows-Lautstärkemixer	Mélangeur Windows	Mixer do Windows
