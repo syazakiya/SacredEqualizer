@@ -1,0 +1,15 @@
+[package]
+name = "sacred-master"
+version = "4.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "SacredMaster4"
+crate-type = ["cdylib"]
+
+[profile.release]
+panic = "abort"
+strip = true
+
+[workspace]
