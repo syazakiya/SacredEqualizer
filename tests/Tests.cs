@@ -2,10 +2,13 @@ using System;
 using System.IO;
 using System.Linq;
 using System.Globalization;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Controls;
+using System.Windows.Threading;
 
 namespace SacredEqualizer;
 
@@ -74,6 +77,7 @@ internal static class Tests
             }
             Console.WriteLine("EQ tests passed");
             var app = new Application();
+            TestBassWriteCancellation();
             TestSystemDrive();
             foreach(var weight in new[]{FontWeights.Normal,FontWeights.SemiBold}) {
                 var typeface=new Typeface(Art.InterfaceFont,FontStyles.Normal,weight,FontStretches.Normal);
@@ -440,7 +444,7 @@ internal static class Tests
             using(var reader=File.OpenRead(profile)) {
                 var release=System.Threading.Tasks.Task.Delay(1100).ContinueWith(_=>reader.Dispose());
                 var pending=link.Current.Copy(); pending.Bass=8;
-                link.BypassOnExit(pending).GetAwaiter().GetResult();
+                link.BypassAsync(pending).GetAwaiter().GetResult();
                 release.GetAwaiter().GetResult();
             }
             var reopened=LinkedProfile.Open(dir.FullName,local);
@@ -455,6 +459,55 @@ internal static class Tests
             Assert(original==File.ReadAllText(local) && dir.GetFiles("*.tmp").Length==0,"Keep locked original and clean temp files");
         } finally { dir.Delete(true); }
         Console.WriteLine("Transient and persistent file locks passed");
+    }
+    static void TestBassWriteCancellation()
+    {
+        var dir=Directory.CreateDirectory(Path.Combine(Path.GetTempPath(),Guid.NewGuid().ToString("N")));
+        try {
+            string folder=dir.CreateSubdirectory("config").FullName;
+            string config=Path.Combine(folder,"config.txt"), profile=Path.Combine(folder,"SacredEqualizer.txt");
+            const string include="# Sacred Equalizer: managed include\r\nInclude: SacredEqualizer.txt";
+            File.WriteAllText(config,include);
+            var initial=Mix.Decode("1,1,0,0,0,6,2,-2,-2,0,0,1,2,2");
+            initial.SetSystemDrive(true);
+            string original=LinkedProfile.Format(initial);
+            File.WriteAllText(profile,original);
+            var link=LinkedProfile.Open(folder,null,_=>true);
+            var prefs=new Settings(Path.Combine(dir.FullName,"player.txt")){VolumeWarnings=false,Locale="ru"};
+            var studio=new Studio(true,prefs,link);
+            try {
+                var surface=(Canvas)((Canvas)studio.Preview).Children[0];
+                var bass=EqPanels(surface).First().Children.OfType<Fader>().First();
+                var power=surface.Children.OfType<Button>().Single(b=>(string)b.ToolTip=="Выключить обработку");
+                bass.Set(12);
+                var edit=prefs.Current;
+                Assert(edit.Enabled && !edit.UsesSystemEffect && edit.Bass==12,"Bass-only edit at zero Master");
+                using var changes=new FileSystemWatcher(folder);
+                int temporary=0;
+                changes.Created+=(_,e)=>{ if(e.Name.EndsWith(".tmp",StringComparison.OrdinalIgnoreCase)) Interlocked.Increment(ref temporary); };
+                changes.EnableRaisingEvents=true;
+                void Finish(Task task) {
+                    var frame=new DispatcherFrame();
+                    task.ContinueWith(_=>frame.Continue=false,TaskScheduler.Default);
+                    Dispatcher.PushFrame(frame);
+                    task.GetAwaiter().GetResult();
+                }
+                using(var reader=File.OpenRead(profile)) {
+                    var pending=studio.WriteProfile(edit);
+                    Assert(!pending.IsCompleted,"Bass writer blocked by the reader");
+                    power.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    Assert(!prefs.Current.Enabled,"Power off with pending bass");
+                    Finish(pending);
+                    Assert(File.ReadAllText(profile)==original && link.Current.Bass==0,"No stale GraphicEQ committed");
+                }
+                Finish(studio.WriteProfile(prefs.Current));
+                Assert(File.ReadAllText(profile)==LinkedProfile.Format(prefs.Current) && File.ReadAllText(config)==include,
+                    "Bypass preserves settings as comments and leaves config.txt untouched");
+                if((File.GetAttributes(Path.GetTempPath())&FileAttributes.ReparsePoint)==0)
+                    Assert(Volatile.Read(ref temporary)==0,"No early temporary-file reload in the watched directory");
+            } finally { studio.Close(); }
+        } finally { dir.Delete(true); }
+        Console.WriteLine("Zero-Master bass cancellation, isolated staging and bypass passed");
     }
     static void TestMediaAndRecovery()
     {
@@ -644,7 +697,7 @@ internal static class Tests
             }
             link.Apply(m);
             var pending=m.Copy(); pending.Bass=8;
-            link.BypassOnExit(pending).GetAwaiter().GetResult();
+            link.BypassAsync(pending).GetAwaiter().GetResult();
             var afterExit=Open().Current;
             Assert(!afterExit.Enabled && afterExit.Master==48 && afterExit.Bass==8 && afterExit.SystemDrive && pending.Enabled,"Exit bypass retains levels and latest edits");
             Assert(File.ReadAllLines(profile).All(x=>x.StartsWith("#")) && File.ReadAllText(config)==include,"Exit removes all active filters from the managed profile only");
@@ -712,7 +765,7 @@ internal static class Tests
             Assert(File.ReadAllText(profile).Contains("GraphicEQ:"),"Re-enable saved profile");
             link.Apply(off);
             File.WriteAllText(profile,"# external");
-            try { link.BypassOnExit(boost).GetAwaiter().GetResult(); throw new Exception("Exit overwrote another editor"); } catch(IOException) { }
+            try { link.BypassAsync(boost).GetAwaiter().GetResult(); throw new Exception("Exit overwrote another editor"); } catch(IOException) { }
             try { link.NotifyBypass(); throw new Exception("Notified an unrelated profile"); } catch(IOException) { }
             try { link.Apply(off); throw new Exception("Ignored external edit to a cached bypass"); } catch(IOException) { }
             Assert(File.ReadAllText(profile)=="# external","Never replace other profiles");
@@ -733,7 +786,7 @@ internal static class Tests
             var link=LinkedProfile.Open(folder.FullName,legacy);
             Assert(link.Current.Bass==5 && link.Current.Preamp==-18 && File.ReadAllText(profile)==original,"Preserve live levels");
             var legacyCurve=link.Current.Copy();
-            link.BypassOnExit(legacyCurve).GetAwaiter().GetResult();
+            link.BypassAsync(legacyCurve).GetAwaiter().GetResult();
             link=LinkedProfile.Open(folder.FullName,legacy);
             Assert(!link.Current.Enabled && link.Current.LegacyBass && link.Current.GainAtBand(0)==legacyCurve.GainAtBand(0),"Preserve shelf after bypass and restart");
             link.Apply(mix);

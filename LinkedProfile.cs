@@ -126,8 +126,7 @@ internal sealed class LinkedProfile
         if(!Linked(config) || (File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0 || File.ReadAllText(path)!=expected)
             throw new IOException("Системный профиль изменился. Перезапустите Sacred Equalizer для синхронизации.");
     }
-    // APO watches the entire config directory. It can start a reload on the
-    // temporary file, before the atomic replacement has finished. Re-notify it
+    // APO can coalesce filesystem events during its transition. Re-notify it
     // once after bypass or reducing drive, only for a still-owned profile.
     public void NotifyBypass()
     {
@@ -145,7 +144,7 @@ internal sealed class LinkedProfile
             return true;
         });
     }
-    internal async Task BypassOnExit(Mix latest)
+    internal async Task BypassAsync(Mix latest)
     {
         var off=latest.Copy();
         off.Enabled=false;
@@ -179,9 +178,9 @@ internal sealed class LinkedProfile
         string text=Format(mix);
         if(text!=last) {
             VerifyModule(mix);
-            ProfileFiles.Replace(path,Encoding.ASCII.GetBytes(text),VerifyWrite);
+            ProfileFiles.Replace(path,Encoding.ASCII.GetBytes(text),VerifyWrite,cancel);
         }
-        else ProfileFiles.Retry(path,()=>{ VerifyWrite(); return true; });
+        else ProfileFiles.Retry(path,()=>{ VerifyWrite(); return true; },cancel:cancel);
         last=text; Current=mix; NeedsCorrection=false;
     }
 }

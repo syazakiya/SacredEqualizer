@@ -18,8 +18,8 @@ using static SacredEqualizer.Lang;
 
 [assembly: AssemblyTitle("Sacred Equalizer")]
 [assembly: AssemblyProduct("Sacred Equalizer")]
-[assembly: AssemblyVersion("2.1.10.0")]
-[assembly: AssemblyFileVersion("2.1.10.0")]
+[assembly: AssemblyVersion("2.1.11.0")]
+[assembly: AssemblyFileVersion("2.1.11.0")]
 
 namespace SacredEqualizer;
 
@@ -76,7 +76,7 @@ internal sealed class Studio : Window
     Mix PlaybackMix()=>linked==null?Mix:new Mix { Enabled=Mix.Enabled,Master=Mix.LocalBoost };
     readonly DispatcherTimer apply=new() { Interval=TimeSpan.FromMilliseconds(165) };
     Task write=Task.CompletedTask;
-    CancellationTokenSource pendingBoost;
+    CancellationTokenSource pendingEQ;
     bool reading,closed,changed,writing;
     bool finishing,suspended,retryDetection;
     Tray tray;
@@ -424,7 +424,7 @@ internal sealed class Studio : Window
                 e.Cancel=true;
                 if(closed) return;
                 closed=true; apply.Stop(); clock.Stop(); feedback.Stop(); analyzer.Listen(false);
-                if(!restarting) pendingBoost?.Cancel();
+                if(!restarting) pendingEQ?.Cancel();
                 meter?.Dispose(); meter=null;
                 foregroundUpdate?.Cancel();
                 var pendingMix=changed?Mix:null;
@@ -460,7 +460,7 @@ internal sealed class Studio : Window
                 // After a startup sharing violation only use a freshly verified
                 // profile and its own controls, never the fallback player mix.
                 var profile=linked??await Task.Run(LinkedProfile.Detect);
-                if(profile!=null) await profile.BypassOnExit(linked!=null?Mix:profile.Current);
+                if(profile!=null) await profile.BypassAsync(linked!=null?Mix:profile.Current);
                 return;
             } catch(Exception ex) {
                 string message=T("Не удалось отключить EQ. Повторить попытку? При выборе «Нет» обработка может остаться включённой после выхода.");
@@ -699,16 +699,26 @@ internal sealed class Studio : Window
         if(!await MediaRemote.Command(media,delta,seconds)) { nextScan=DateTime.MinValue; return; }
         if(!closed) ScanMedia();
     }
-    async Task WriteProfile(Mix snapshot,CancellationToken cancel=default)
+    internal async Task WriteProfile(Mix snapshot)
     {
-        bool notify=linked.NeedsCorrection || !snapshot.Enabled ||
+        if(!snapshot.Enabled) {
+            await linked.BypassAsync(snapshot);
+            return;
+        }
+        // GraphicEQ can still be active at zero Master. Every active write
+        // needs a cancellation token, including retries while the file is busy.
+        using var pending=new CancellationTokenSource();
+        pendingEQ=pending;
+        var cancel=pending.Token;
+        bool notify=linked.NeedsCorrection ||
             (linked.Current.Enabled && snapshot.SystemMaster<linked.Current.SystemMaster);
         try {
             await Task.Run(()=>linked.Apply(snapshot,cancel));
             if(!notify) return;
             await Task.Delay(120,cancel);
-            if((snapshot.Enabled && !closed && !changed) || (!snapshot.Enabled && !Mix.Enabled)) await Task.Run(linked.NotifyChange);
+            if(!closed && !changed) await Task.Run(linked.NotifyChange);
         } catch(OperationCanceledException) when(cancel.IsCancellationRequested) { }
+        finally { if(pendingEQ==pending) pendingEQ=null; }
     }
     async void ApplySystem()
     {
@@ -717,8 +727,7 @@ internal sealed class Studio : Window
         apply.Stop(); changed=false;
         var snapshot=Mix;
         writing=true;
-        if(snapshot.UsesSystemEffect) pendingBoost=new CancellationTokenSource();
-        try { await (write=WriteProfile(snapshot,pendingBoost?.Token??default)); }
+        try { await (write=WriteProfile(snapshot)); }
         catch(Exception ex) {
             if(closed) return;
             write=Task.CompletedTask;
@@ -727,7 +736,6 @@ internal sealed class Studio : Window
             displayedModule=null;
             settings.Current=linked.InitialMix(); RenderMix(); ScheduleSave(); Error(ex);
         } finally {
-            pendingBoost?.Dispose(); pendingBoost=null;
             writing=false;
             if(changed && !closed) {
                 if(!Mix.Enabled || (snapshot.UsesSystemEffect && !Mix.UsesSystemEffect)) ApplySystem();
@@ -966,10 +974,10 @@ internal sealed class Studio : Window
             // a comment. Persist the selection on the next edit or full exit.
             bool selectionOnly=linked!=null && !writing && !changed && next.Master==0 && Mix.Master==0 &&
                 next.DriveVersion!=Mix.DriveVersion && next.LegacyBass==Mix.LegacyBass && next.Encode()==Mix.Encode();
+            pendingEQ?.Cancel();
             ClearFeedback(); settings.Current=next; RenderMix(animate);
             if(linked!=null && !preview && !selectionOnly) {
                 changed=true; apply.Stop();
-                if(!next.UsesSystemEffect) pendingBoost?.Cancel();
                 if(!next.Enabled || lowering) ApplySystem();
                 if(changed && next.Enabled) apply.Start();
             }
