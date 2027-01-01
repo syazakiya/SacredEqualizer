@@ -30,6 +30,9 @@ pub const INSTALL_MODULE: &str = "--install-master-module";
 const INSTALL_URL: &str =
     "https://downloads.sourceforge.net/project/equalizerapo/1.4.2/EqualizerAPO-x64-1.4.2.exe";
 const INSTALL_HASH: &str = "7403BE7427BBE1936A40DDED082829B6E217FC4F5990FEE5CBA501F0AE055AFA";
+pub const CABLE_ZIP: &str = "VBCABLE_Driver_Pack46.zip";
+const CABLE_URL: &str = "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack46.zip";
+const CABLE_HASH: &str = "BC44E8974191A5A2427D6C979E2DAB08DBB09925F3F435DFA2F0BA3E45B6EB90";
 pub const TITLE: &str = "Sacred Equalizer 2.1.11 · Rust";
 
 fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
@@ -238,6 +241,33 @@ pub fn enable_module(opts: Options) -> Result<(), String> {
 pub fn install_apo() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
     let file = dir.path().join("EqualizerAPO-x64-1.4.2.exe");
+    download(&file, INSTALL_URL)?;
+    // Keep the verified file open without write/delete sharing through launch.
+    let _guard = verify_download(&file, INSTALL_HASH)?;
+    run_elevated(&file, "")
+}
+
+// Save an unmodified, separately licensed archive. The user decides whether
+// to extract and run VB-Audio's installer, independently of Sacred setup.
+pub fn download_cable(path: &Path) -> io::Result<()> {
+    if path
+        .extension()
+        .is_none_or(|s| !s.eq_ignore_ascii_case("zip"))
+    {
+        return Err(io::Error::other("VBCABLE: .zip"));
+    }
+    let temp = tempfile::NamedTempFile::new_in(
+        path.parent()
+            .ok_or_else(|| io::Error::other("VBCABLE: path"))?,
+    )?
+    .into_temp_path();
+    download(&temp, CABLE_URL)?;
+    drop(verify_download(&temp, CABLE_HASH)?);
+    temp.persist_noclobber(path)?;
+    Ok(())
+}
+
+fn download(file: &Path, url: &str) -> io::Result<()> {
     let status = Command::new(known(&FOLDERID_System)?.join("curl.exe"))
         .creation_flags(CREATE_NO_WINDOW)
         .args([
@@ -251,26 +281,43 @@ pub fn install_apo() -> io::Result<()> {
             "--max-filesize",
             "13000000",
             "-fsSL",
-            INSTALL_URL,
+            url,
             "-o",
         ])
-        .arg(&file)
+        .arg(file)
         .status()?;
     if !status.success() {
-        return Err(io::Error::other(
-            "Equalizer APO 1.4.2: downloads.sourceforge.net",
-        ));
+        return Err(io::Error::other(format!("curl {status}: {url}")));
     }
-    // Keep the verified file open without write/delete sharing through launch.
+    Ok(())
+}
+fn verify_download(file: &Path, expected: &str) -> io::Result<fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
-    let mut input = fs::OpenOptions::new()
-        .read(true)
-        .share_mode(1)
-        .open(&file)?;
+    let mut input = fs::OpenOptions::new().read(true).share_mode(1).open(file)?;
     let mut hash = Sha256::new();
     io::copy(&mut input, &mut hash)?;
-    if format!("{:X}", hash.finalize()) != INSTALL_HASH {
-        return Err(io::Error::other("Equalizer APO: SHA-256 mismatch"));
+    if format!("{:X}", hash.finalize()) != expected {
+        return Err(io::Error::other("SHA-256 mismatch"));
     }
-    run_elevated(&file, "")
+    Ok(input)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn truncated_driver_archive_is_rejected() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join(CABLE_ZIP);
+        fs::write(&file, b"PK").unwrap();
+        assert!(verify_download(&file, CABLE_HASH).is_err());
+    }
+    #[test]
+    #[ignore = "Downloads the official archive to a temporary directory, never runs it"]
+    fn official_vb_package() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join(CABLE_ZIP);
+        download_cable(&file).unwrap();
+        assert_eq!(fs::metadata(&file).unwrap().len(), 1324680);
+    }
 }

@@ -11,6 +11,7 @@ mod meter;
 mod mix;
 mod platform;
 mod player;
+mod routing;
 mod settings;
 mod spectrum;
 mod tray;

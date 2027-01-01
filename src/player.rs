@@ -544,6 +544,8 @@ pub struct Player {
     track: Option<Track>,
     mixer: Option<Mixer>,
     stream: Option<OutputStream>,
+    output: Option<cpal::Device>,
+    cable_input: Option<cpal::Device>,
     output_failed: Arc<AtomicBool>,
 }
 
@@ -552,15 +554,34 @@ impl Player {
         Self::default()
     }
 
-    pub fn set_mix(&mut self, mix: Mix) {
-        if mix != self.mix {
-            self.mix = mix;
-            if let Some(track) = &self.track {
-                let _ = track.commands.send(Command::Mix(mix));
-                // Do not resume with buffered samples from a louder setting.
-                if track.transport.paused.load(Ordering::Relaxed) {
-                    let _ = self.seek(self.position());
-                }
+    fn local_mix(&self) -> Mix {
+        if self.feeds_cable() {
+            Mix {
+                enabled: false,
+                ..Mix::default()
+            }
+        } else {
+            self.mix
+        }
+    }
+    pub fn feeds_cable(&self) -> bool {
+        self.output
+            .as_ref()
+            .zip(self.cable_input.as_ref())
+            .is_some_and(|(a, b)| crate::cable::same(a, b))
+    }
+    pub fn set_mix(&mut self, mix: Mix, cable_input: Option<&cpal::Device>) {
+        let before = self.local_mix();
+        self.cable_input = cable_input.cloned();
+        self.mix = mix;
+        let mix = self.local_mix();
+        if mix != before
+            && let Some(track) = &self.track
+        {
+            let _ = track.commands.send(Command::Mix(mix));
+            // Do not resume with buffered samples from a louder setting.
+            if track.transport.paused.load(Ordering::Relaxed) {
+                let _ = self.seek(self.position());
             }
         }
     }
@@ -596,7 +617,11 @@ impl Player {
         };
         if self.mixer.is_none() {
             let failed = self.output_failed.clone();
-            let mut stream = OutputStreamBuilder::from_default_device()
+            use cpal::traits::HostTrait;
+            let device = cpal::default_host()
+                .default_output_device()
+                .ok_or("Нет устройства вывода.")?;
+            let mut stream = OutputStreamBuilder::from_device(device.clone())
                 .and_then(|builder| {
                     builder
                         .with_error_callback(move |_| failed.store(true, Ordering::Release))
@@ -606,8 +631,13 @@ impl Player {
             stream.log_on_drop(false);
             self.mixer = Some(stream.mixer().clone());
             self.stream = Some(stream);
+            self.output = Some(device);
         }
-        self.track = Some(Track::start(input, self.mix, self.mixer.as_ref().unwrap())?);
+        self.track = Some(Track::start(
+            input,
+            self.local_mix(),
+            self.mixer.as_ref().unwrap(),
+        )?);
         Ok(())
     }
 
@@ -704,6 +734,7 @@ impl Player {
         self.files.clear();
         self.mixer = None;
         self.stream = None;
+        self.output = None;
         self.output_failed = Arc::default();
     }
 

@@ -24,6 +24,7 @@ impl Harness {
     fn frame(&mut self, events: Vec<Event>) {
         self.now += 0.04;
         self.app.save_at = None;
+        self.app.unsaved = false;
         let raw = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SIZE)),
             time: Some(self.now),
@@ -118,4 +119,76 @@ fn slider_publishes_to_apo_and_exit_preserves_last_adjustment() {
     assert_eq!(off.bands, h.app.settings.mix.bands);
     assert!(!off.enabled);
     assert_eq!(off.master, 0);
+}
+
+#[test]
+fn retry_exit_rechecks_a_conflicting_profile() {
+    let mut h = Harness::new();
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("config.txt");
+    std::fs::write(&config, b"# original").unwrap();
+    h.app.apo = Some(Apo::connect(temp.path(), h.app.settings.mix).unwrap());
+    let valid = std::fs::read(&config).unwrap();
+    h.app.settings.mix.bands[1] = 9;
+    h.app.apply_at = Some(Instant::now() + Duration::from_millis(150));
+    std::fs::write(&config, b"# changed").unwrap();
+    h.app.close(&h.ctx);
+    let dialog = h.app.dialog.take().unwrap();
+    assert_eq!(dialog.ok, "Retry");
+    assert!(!h.app.quitting);
+    h.app.perform(dialog.task.unwrap()).unwrap();
+    h.frame(vec![]);
+    assert!(!h.app.quitting);
+    assert!(h.app.apo.as_ref().unwrap().current().enabled);
+    std::fs::write(&config, valid).unwrap();
+    let retry = h.app.dialog.take().unwrap().task.unwrap();
+    h.app.perform(retry).unwrap();
+    h.frame(vec![]);
+    assert!(h.app.quitting);
+    let saved = Apo::detect(temp.path()).unwrap().unwrap().current();
+    assert!(!saved.enabled);
+    assert_eq!(saved.bands[1], 9);
+}
+
+#[test]
+fn main_windows_action_selects_setup_or_profile_before_optional_routing() {
+    let mut h = Harness::new();
+    h.app.drawer = Some(Page::Windows);
+    h.frame(vec![]);
+    h.click(889., 229.);
+    assert!(matches!(
+        h.app.dialog.take().unwrap().task,
+        Some(Task::Install)
+    ));
+    h.app.installed = true;
+    h.frame(vec![]);
+    h.click(889., 229.);
+    assert!(matches!(
+        h.app.dialog.take().unwrap().task,
+        Some(Task::Connect)
+    ));
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("config.txt"), b"# user filters\r\n").unwrap();
+    let off = Mix {
+        enabled: false,
+        ..Mix::default()
+    };
+    h.app.apo = Some(Apo::connect(tmp.path(), off).unwrap());
+    h.app.settings.mix = off;
+    h.frame(vec![]);
+    h.click(889., 229.);
+    assert!(Apo::detect(tmp.path()).unwrap().unwrap().current().enabled);
+    assert!(h.app.cable.is_none());
+    assert!(h.app.job.is_none());
+}
+
+#[test]
+fn manual_cable_exit_requires_confirmation() {
+    let mut h = Harness::new();
+    h.app.request_stop(true);
+    assert!(!h.app.quitting);
+    let task = h.app.dialog.take().unwrap().task.unwrap();
+    assert!(matches!(task, Task::StopCable { exit: true }));
+    h.app.perform(task).unwrap();
+    assert!(h.app.quitting);
 }

@@ -192,6 +192,22 @@ impl Settings {
             curve(m)
         )
     }
+    pub fn backup_unreadable() -> io::Result<()> {
+        let dir = Self::folder()?;
+        let file = dir.join("rust-player.txt");
+        if !file.try_exists()? {
+            return Ok(());
+        }
+        let mut original = fs::File::open(file)?;
+        let mut copy = tempfile::Builder::new()
+            .prefix("rust-player-")
+            .suffix(".bak")
+            .tempfile_in(dir)?;
+        io::copy(&mut original, &mut copy)?;
+        copy.as_file().sync_all()?;
+        copy.keep()?;
+        Ok(())
+    }
     pub fn save(&self, linked: bool) -> io::Result<()> {
         let dir = Self::folder()?;
         fs::create_dir_all(&dir)?;

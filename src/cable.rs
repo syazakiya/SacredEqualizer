@@ -1,6 +1,8 @@
-//! VB-CABLE is a separate, user-installed Windows endpoint. Never switch the
-//! Windows default device, capture an arbitrary microphone, or feed a cable back into itself.
+//! Listen to the virtual *render* endpoint with WASAPI loopback. This also
+//! works with a disabled recording endpoint and never opens a microphone.
+mod buffer;
 use crate::{mix::Mix, player::CableDsp, spectrum::Spectrum};
+use buffer::Buffered;
 use cpal::{
     Device, SampleFormat, Stream,
     traits::{DeviceTrait, HostTrait, StreamTrait},
@@ -8,72 +10,54 @@ use cpal::{
 use crossbeam_queue::ArrayQueue;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
-fn is_cable(name: &str) -> bool {
+pub fn vb_cable(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     n.contains("vb-audio") && n.contains("cable")
+}
+fn is_cable(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    vb_cable(name) || n.ends_with("(virtual audio cable)")
+}
+pub fn same(a: &Device, b: &Device) -> bool {
+    matches!((a.as_inner(),b.as_inner()),(cpal::platform::DeviceInner::Wasapi(x),cpal::platform::DeviceInner::Wasapi(y)) if x==y)
 }
 fn err(e: impl ToString) -> String {
     e.to_string()
 }
 
+pub struct Endpoint {
+    pub name: String,
+    pub device: Device,
+}
 #[derive(Default)]
 pub struct Devices {
-    pub inputs: Vec<String>,
-    pub outputs: Vec<String>,
+    pub inputs: Vec<Endpoint>,
+    pub outputs: Vec<Endpoint>,
 }
 impl Devices {
     pub fn scan() -> Result<Self, String> {
         let host = cpal::default_host();
-        let names = |device: Device| device.name().ok();
-        let inputs = host
-            .input_devices()
-            .map_err(err)?
-            .filter_map(names)
-            .filter(|n| is_cable(n))
-            .collect();
-        let mut outputs: Vec<_> = host
+        let (mut inputs, mut outputs): (Vec<_>, Vec<_>) = host
             .output_devices()
             .map_err(err)?
-            .filter_map(names)
-            .filter(|n| !is_cable(n))
-            .collect();
-        if let Some(default) = host.default_output_device().and_then(|d| d.name().ok()) {
-            outputs.sort_by_key(|name| name != &default);
+            .filter_map(|device| {
+                Some(Endpoint {
+                    name: device.name().ok()?,
+                    device,
+                })
+            })
+            .partition(|d| is_cable(&d.name));
+        inputs.sort_by_key(|d| !vb_cable(&d.name));
+        if let Some(default) = host.default_output_device() {
+            outputs.sort_by_key(|d| !same(&d.device, &default));
         }
         Ok(Self { inputs, outputs })
     }
 }
 
-struct Buffered {
-    data: Arc<ArrayQueue<[f32; 2]>>,
-    primed: bool,
-    target: usize,
-}
-impl Buffered {
-    fn new(rate: u32) -> Self {
-        let target = rate as usize / 40;
-        Self {
-            data: Arc::new(ArrayQueue::new(target * 4)),
-            primed: false,
-            target,
-        }
-    }
-    fn frame(&mut self) -> [f32; 2] {
-        if !self.primed {
-            if self.data.len() < self.target {
-                return [0.; 2];
-            }
-            self.primed = true;
-        }
-        self.data.pop().unwrap_or_else(|| {
-            self.primed = false;
-            [0.; 2]
-        })
-    }
-}
 pub struct Cable {
     _streams: [Stream; 2],
     rate: u32,
@@ -81,41 +65,30 @@ pub struct Cable {
     samples: Arc<ArrayQueue<f32>>,
     spectrum: Spectrum,
     failed: Arc<AtomicBool>,
+    signal: Arc<AtomicU32>,
+    pub source: Device,
 }
 impl Cable {
-    pub fn start(input: &str, output: &str, mix: Mix) -> Result<Self, String> {
-        if !is_cable(input) || is_cable(output) {
-            return Err("VB-CABLE: invalid route".into());
+    pub fn start(input: &Endpoint, output: &Endpoint, mix: Mix) -> Result<Self, String> {
+        if !is_cable(&input.name) || is_cable(&output.name) || same(&input.device, &output.device) {
+            return Err("Проверьте выбранные устройства.".into());
         }
-        let host = cpal::default_host();
-        let src = host
-            .input_devices()
-            .map_err(err)?
-            .find(|d| d.name().as_deref().ok() == Some(input))
-            .ok_or(input)?;
-        let dest = host
-            .output_devices()
-            .map_err(err)?
-            .find(|d| d.name().as_deref().ok() == Some(output))
-            .ok_or(output)?;
-        let a = src.default_input_config().map_err(err)?;
+        let src = &input.device;
+        let dest = &output.device;
+        let a = src.default_output_config().map_err(err)?;
         let b = dest.default_output_config().map_err(err)?;
-        let rate = a.sample_rate().0;
-        if rate != b.sample_rate().0
-            || !(44100..=96000).contains(&rate)
-            || [&a, &b]
-                .iter()
-                .any(|c| c.channels() != 2 || c.sample_format() != SampleFormat::F32)
-        {
-            return Err(
-                "VB-CABLE: set both endpoints to stereo, 48 000 Hz in Windows → Sound → Advanced."
-                    .into(),
-            );
+        let rate = b.sample_rate().0;
+        if [&a, &b].iter().any(|c| {
+            !(44100..=96000).contains(&c.sample_rate().0)
+                || c.channels() != 2
+                || c.sample_format() != SampleFormat::F32
+        }) {
+            return Err("В свойствах обоих устройств Windows выберите стерео, 48 000 Гц.".into());
         }
         let failed = Arc::new(AtomicBool::new(false));
         let fail =
             |flag: Arc<AtomicBool>| move |_: cpal::StreamError| flag.store(true, Ordering::Release);
-        let mut buffer = Buffered::new(rate);
+        let mut buffer = Buffered::new(a.sample_rate().0, rate);
         let queue = buffer.data.clone();
         let capture = src
             .build_input_stream(
@@ -134,10 +107,14 @@ impl Cable {
         let update = pending.clone();
         let samples = Arc::new(ArrayQueue::new(rate as usize / 8));
         let viz = samples.clone();
+        let signal = Arc::new(AtomicU32::new(0));
+        let live = signal.clone();
         let render = dest
             .build_output_stream(
                 &b.config(),
                 move |data: &mut [f32], _| {
+                    buffer.begin_block();
+                    let mut audible = false;
                     if dsp.ready()
                         && let Some(new) = update.pop()
                     {
@@ -145,10 +122,18 @@ impl Cable {
                     }
                     for pair in data.as_chunks_mut::<2>().0 {
                         let mut frame = buffer.frame();
+                        audible |= frame[0].abs().max(frame[1].abs()) > 0.00001;
                         dsp.process(&mut frame);
                         pair.copy_from_slice(&frame);
                         viz.force_push((frame[0] + frame[1]) * 0.5);
                     }
+                    let ttl = if audible {
+                        rate / 2
+                    } else {
+                        live.load(Ordering::Relaxed)
+                            .saturating_sub((data.len() / 2) as u32)
+                    };
+                    live.store(ttl, Ordering::Relaxed);
                 },
                 fail(failed.clone()),
                 None,
@@ -161,12 +146,17 @@ impl Cable {
             pending,
             samples,
             failed,
+            signal,
+            source: src.clone(),
             rate,
             spectrum: Spectrum::new(rate),
         })
     }
-    pub fn failed(&self) -> bool {
-        self.failed.load(Ordering::Acquire)
+    pub fn take_failure(&self) -> bool {
+        self.failed.swap(false, Ordering::AcqRel)
+    }
+    pub fn signal(&self) -> bool {
+        self.signal.load(Ordering::Relaxed) > 0
     }
     pub fn apply(&self, mix: Mix) {
         self.pending.force_push(CableDsp::new(self.rate, mix));
@@ -187,19 +177,10 @@ mod tests {
     #[test]
     fn cable_only() {
         assert!(is_cable("CABLE Output (VB-Audio Virtual Cable)"));
+        assert!(is_cable("CABLE Input (VB-Audio Virtual Cable)"));
+        assert!(is_cable("Line 1 (Virtual Audio Cable)"));
         assert!(!is_cable("Microphone (Realtek Audio)"));
         assert!(!is_cable("USB Cable"));
-    }
-    #[test]
-    fn underrun_is_silent_and_rebuffers() {
-        let mut b = Buffered::new(80);
-        b.data.force_push([0.5, -0.5]);
-        assert_eq!(b.frame(), [0.; 2]);
-        b.data.force_push([0.2; 2]);
-        assert_eq!(b.frame(), [0.5, -0.5]);
-        assert_eq!(b.frame(), [0.2; 2]);
-        assert_eq!(b.frame(), [0.; 2]);
-        assert!(!b.primed);
     }
 
     #[test]

@@ -8,6 +8,7 @@ use crate::{
     mix::Mix,
     platform,
     player::Player,
+    routing::{self, AudioApp, Route},
     settings::Settings,
     tray::Tray,
 };
@@ -19,6 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod devices;
 mod drawers;
 #[cfg(test)]
 mod tests;
@@ -35,12 +37,14 @@ enum Page {
 }
 enum Job {
     Apo,
+    CableDownload,
     Master,
 }
 enum Task {
     Edit(Mix),
     ResetMaster(Mix),
     Install,
+    DownloadCable,
     Connect,
     Disconnect,
     Master,
@@ -48,7 +52,11 @@ enum Task {
     Skip(i32),
     Toggle,
     StartCable,
-    Quit,
+    StopCable { exit: bool },
+    RetryCable { exit: bool },
+    OpenMixer,
+    RetryExit,
+    ForceExit,
 }
 struct Dialog {
     title: String,
@@ -134,7 +142,14 @@ pub struct Studio {
     cover: Option<Cover>,
     apo: Option<Apo>,
     installed: bool,
+    uncertain_apo: bool,
     cable: Option<Cable>,
+    route: Option<Route>,
+    apps: Vec<AudioApp>,
+    app_index: usize,
+    manual_choice: bool,
+    sessions_failed: bool,
+    refresh_at: Option<Instant>,
     devices: Devices,
     input: usize,
     output: usize,
@@ -144,9 +159,12 @@ pub struct Studio {
     tray: Option<Tray>,
     hidden: bool,
     quitting: bool,
+    force_exit: bool,
     allow: bool,
     feedback: Option<(Instant, bool)>,
     save_at: Option<Instant>,
+    unsaved: bool,
+    protect_settings: bool,
     apply_at: Option<Instant>,
     job: Option<(Job, JoinHandle<Result<(), String>>)>,
 }
@@ -174,7 +192,14 @@ impl Studio {
             meter: live.then(Meter::new),
             apo: None,
             installed: false,
+            uncertain_apo: false,
             cable: None,
+            route: None,
+            apps: Vec::new(),
+            app_index: 0,
+            manual_choice: false,
+            sessions_failed: false,
+            refresh_at: None,
             devices: Devices::default(),
             input: 0,
             output: 0,
@@ -189,9 +214,12 @@ impl Studio {
             },
             hidden: false,
             quitting: false,
+            force_exit: false,
             allow: false,
             feedback: None,
             save_at: None,
+            unsaved: false,
+            protect_settings: loaded.is_err(),
             apply_at: None,
             job: None,
         };
@@ -211,7 +239,17 @@ impl Studio {
             return Ok(());
         }
         self.flush()?;
-        let profile = dir.map(|p| Apo::detect(&p)).transpose()?.flatten();
+        let profile = match dir.map(|p| Apo::detect(&p)).transpose() {
+            Ok(profile) => {
+                self.uncertain_apo = false;
+                profile.flatten()
+            }
+            Err(e) => {
+                self.uncertain_apo = true;
+                self.sync_audio();
+                return Err(e);
+            }
+        };
         if let Some(p) = &profile {
             if self
                 .apo
@@ -230,7 +268,7 @@ impl Studio {
             }
             self.settings.mix = m;
             if reset {
-                self.ask("Сброс системного усилителя",self.settings.opts.t("Поставьте музыку на паузу и убавьте громкость. Убрать усилитель из старого профиля и сохранить EQ? При отмене обработка отключится и плеер закроется.").into(),"Сбросить на 0 дБ",Task::ResetMaster(m));
+                self.ask("Сброс системного усилителя",self.settings.opts.t("Поставьте музыку на паузу и убавьте громкость. Убрать усилитель из старого профиля и сохранить EQ? При отмене обработка отключится и плеер закроется.").into(),"Сбросить до 0 дБ",Task::ResetMaster(m));
             }
         } else if self.apo.is_some() {
             self.settings.mix = Mix {
@@ -247,16 +285,18 @@ impl Studio {
         if let Some(c) = &self.cable {
             c.apply(m);
         }
-        // A file playing into an APO/cable must not receive a second EQ pass.
-        self.player
-            .set_mix(if self.apo.is_some() || self.cable.is_some() {
+        // Player checks its actual output before bypassing local DSP for a cable.
+        self.player.set_mix(
+            if self.apo.is_some() || self.uncertain_apo {
                 Mix {
                     enabled: false,
                     ..Mix::default()
                 }
             } else {
                 m
-            });
+            },
+            self.cable.as_ref().map(|c| &c.source),
+        );
     }
     fn flush(&mut self) -> Result<(), String> {
         if self.apply_at.take().is_none() {
@@ -292,13 +332,20 @@ impl Studio {
         Ok(())
     }
     fn dirty(&mut self) {
+        self.unsaved = true;
         self.save_at = Some(Instant::now() + Duration::from_millis(550));
     }
     fn save(&mut self) -> Result<(), String> {
-        if self.save_at.take().is_some() && self.preview.is_none() {
+        self.save_at = None;
+        if self.unsaved && self.preview.is_none() {
+            if self.protect_settings {
+                Settings::backup_unreadable().map_err(|e| e.to_string())?;
+                self.protect_settings = false;
+            }
             self.settings
                 .save(self.apo.is_some() || self.cable.is_some())
                 .map_err(|e| e.to_string())?;
+            self.unsaved = false;
         }
         Ok(())
     }
@@ -398,10 +445,10 @@ impl Studio {
                 self.dirty();
             }
             Task::Disconnect => {
-                self.apply_at = None;
                 if let Some(profile) = &mut self.apo {
                     profile.disconnect()?;
                 }
+                self.apply_at = None;
                 self.apo = None;
                 self.settings.mix = Mix {
                     enabled: false,
@@ -418,6 +465,20 @@ impl Studio {
                     thread::spawn(|| platform::install_apo().map_err(|e| e.to_string())),
                 ));
             }
+            Task::DownloadCable if self.cable.is_none() => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_file_name(platform::CABLE_ZIP)
+                    .add_filter("VB-CABLE", &["zip"])
+                    .save_file()
+                {
+                    self.job = Some((
+                        Job::CableDownload,
+                        thread::spawn(move || {
+                            platform::download_cable(&path).map_err(|e| e.to_string())
+                        }),
+                    ));
+                }
+            }
             Task::Master if self.apo.is_some() => {
                 self.flush()?;
                 let o = self.settings.opts;
@@ -430,11 +491,19 @@ impl Studio {
             Task::Skip(d) => self.player.skip(d)?,
             Task::Toggle => self.player.toggle()?,
             Task::StartCable if self.apo.is_none() && self.cable.is_none() => {
+                self.detect()?;
+                if self.dialog.is_some() {
+                    // Leave a newly discovered system boost reset prompt intact.
+                    return Ok(());
+                }
+                if self.apo.is_some() || self.uncertain_apo {
+                    return Err("Сначала отключите профиль APO.".into());
+                }
                 let (Some(a), Some(b)) = (
                     self.devices.inputs.get(self.input),
                     self.devices.outputs.get(self.output),
                 ) else {
-                    return Err("VB-CABLE".into());
+                    return Err("Проверьте выбранные устройства.".into());
                 };
                 let m = Mix {
                     master: 0,
@@ -443,23 +512,86 @@ impl Studio {
                     drive_version: 0,
                     ..self.settings.mix
                 };
-                self.cable = Some(Cable::start(a, b, m)?);
+                let cable = Cable::start(a, b, m)?;
+                // Start listening before redirecting anything. When Windows declines
+                // the request, keep the cable live for the manual mixer fallback.
+                let route = if self.app_index > 0 {
+                    let app = self
+                        .apps
+                        .get(self.app_index - 1)
+                        .ok_or("Перезапустите музыку и обновите список.")?;
+                    Route::connect(app.clone(), &a.name).map(Some)
+                } else {
+                    Ok(None)
+                };
+                self.cable = Some(cable);
                 self.settings.mix = m;
                 self.sync_audio();
                 self.dirty();
+                match route {
+                    Ok(saved) => self.route = saved,
+                    Err(routing::ConnectError::MissingApp) => {
+                        self.finish_stop(false);
+                        self.scan_devices()?;
+                        return Err("Перезапустите музыку и обновите список.".into());
+                    }
+                    Err(routing::ConnectError::Manual) => {
+                        self.app_index = 0;
+                        self.ask(
+                            "Звук приложения",
+                            self.settings
+                                .opts
+                                .t("Выберите кабель для приложения в микшере Windows.")
+                                .into(),
+                            "Микшер Windows",
+                            Task::OpenMixer,
+                        );
+                    }
+                    Err(routing::ConnectError::Rollback(saved)) => {
+                        self.route = Some(saved);
+                        self.request_stop(false);
+                    }
+                }
             }
-            Task::Quit => self.quitting = true,
+            Task::StopCable { exit } => self.finish_stop(exit),
+            Task::RetryCable { exit } => self.request_stop(exit),
+            Task::OpenMixer => platform::open("ms-settings:apps-volume")?,
+            Task::RetryExit => self.quitting = true,
+            Task::ForceExit => {
+                self.force_exit = true;
+                self.quitting = true;
+            }
             _ => {}
         }
         Ok(())
     }
     fn tick(&mut self) -> Result<(), String> {
         let now = Instant::now();
+        if self.refresh_at.is_some_and(|at| now >= at) {
+            self.refresh_at = None;
+            if self.job.is_none()
+                && self.dialog.is_none()
+                && self.preview.is_none()
+                && self.cable.is_none()
+            {
+                match self.drawer {
+                    Some(Page::Cable) if self.apo.is_none() && !self.uncertain_apo => {
+                        self.scan_devices()?
+                    }
+                    Some(Page::Windows) if self.apo.is_none() => self.detect()?,
+                    _ => {}
+                }
+            }
+        }
         if self.job.as_ref().is_some_and(|(_, j)| j.is_finished()) {
             let (kind, job) = self.job.take().unwrap();
             job.join().map_err(|_| "Setup")??;
             match kind {
                 Job::Apo => self.detect()?,
+                Job::CableDownload => {
+                    let o = self.settings.opts;
+                    self.dialog=Some(Dialog {title:"VB-CABLE · SHA-256 OK".into(),body:o.t("Распакуйте ZIP. Запустите VBCABLE_Setup_x64.exe от администратора, нажмите Install Driver и перезагрузите ПК.").into(),ok:o.t("Понятно").into(),task:None,allow:false});
+                }
                 Job::Master => self.commit(Mix {
                     drive_version: 4,
                     master: 0,
@@ -467,7 +599,12 @@ impl Studio {
                 })?,
             }
         }
-        if self.apply_at.is_some_and(|t| now >= t) {
+        if self.apply_at.is_some_and(|t| now >= t)
+            && !matches!(
+                self.dialog.as_ref().and_then(|d| d.task.as_ref()),
+                Some(Task::RetryExit)
+            )
+        {
             self.flush()?;
         }
         if self.save_at.is_some_and(|t| now >= t) {
@@ -476,45 +613,95 @@ impl Studio {
         if self.feedback.is_some_and(|(t, _)| now >= t) {
             self.feedback = None;
         }
-        if self.cable.as_ref().is_some_and(Cable::failed) {
-            self.stop_cable();
-            return Err("VB-CABLE: device disconnected".into());
+        if self.cable.as_ref().is_some_and(Cable::take_failure) {
+            self.request_stop(false);
+            if self.dialog.is_none() {
+                return Err("Проверьте выбранные устройства.".into());
+            }
         }
         self.player.tick()
     }
-    fn stop_cable(&mut self) {
+    fn request_stop(&mut self, exit: bool) {
+        let o = self.settings.opts;
+        if let Some(route) = &self.route {
+            if let Err(e) = route.restore() {
+                self.ask(
+                    "Звук приложения",
+                    o.t(&e).into(),
+                    "Повторить",
+                    Task::RetryCable { exit },
+                );
+            } else {
+                self.finish_stop(exit);
+            }
+        } else {
+            self.ask("Звук приложения",o.t("В микшере Windows верните приложению выход «По умолчанию», иначе после остановки пропадёт звук.").into(),if exit{"Выйти"}else{"Остановить"},Task::StopCable{exit});
+        }
+    }
+    fn finish_stop(&mut self, exit: bool) {
+        self.route = None;
         self.cable = None;
         self.settings.mix.master = 0;
         self.sync_audio();
         self.dirty();
+        self.quitting = exit;
     }
     fn close(&mut self, ctx: &Context) {
         if self.job.is_some() {
             ctx.send_viewport_cmd(Window::CancelClose);
             return;
         }
-        if !self.quitting {
-            if let Err(e) = self.bypass_on_exit() {
-                ctx.send_viewport_cmd(Window::CancelClose);
-                self.ask("Громкость может вырасти",format!("{}\n{e}",self.settings.opts.t("Не удалось отключить EQ. Повторить запись? При выборе «Нет» обработка может остаться включённой после выхода.")),"Выйти",Task::Quit);
+        if !self.force_exit {
+            self.quitting = false;
+            if self.cable.is_some() {
+                self.request_stop(true);
+                if self.cable.is_some() {
+                    ctx.send_viewport_cmd(Window::CancelClose);
+                    return;
+                }
+                self.quitting = false;
+            }
+            if let Err(e) = self.save() {
+                self.exit_error(ctx, "Не удалось сохранить настройки.", e);
                 return;
             }
-            self.quitting = true;
+            if let Err(e) = self.bypass_on_exit() {
+                self.exit_error(
+                    ctx,
+                    "Не удалось отключить EQ. При выходе эффект может остаться включённым.",
+                    e,
+                );
+                return;
+            }
+        } else {
+            let _ = self.save();
+            let _ = self.bypass_on_exit();
         }
-        let _ = self.save();
+        self.quitting = true;
         ctx.send_viewport_cmd(Window::Close);
+    }
+    fn exit_error(&mut self, ctx: &Context, key: &str, error: String) {
+        ctx.send_viewport_cmd(Window::CancelClose);
+        self.ask(
+            "Не удалось выполнить действие",
+            format!("{}\n{error}", self.settings.opts.t(key)),
+            "Повторить",
+            Task::RetryExit,
+        );
     }
     fn bypass_on_exit(&mut self) -> Result<(), String> {
         let Some(p) = &mut self.apo else {
             return Ok(());
         };
         // Keep the most recent wheel gesture, but never publish a pending boost on exit.
-        if self.apply_at.take().is_some() {
+        if self.apply_at.is_some() {
             p.apply(Mix {
                 enabled: false,
                 master: 0,
                 ..self.settings.mix
-            })
+            })?;
+            self.apply_at = None;
+            Ok(())
         } else {
             p.bypass()
         }
@@ -560,10 +747,10 @@ impl Studio {
             Preview::signal()
         } else if o.visual == 2 || self.hidden {
             [0.; 40]
+        } else if self.player.loaded() && !self.player.feeds_cable() {
+            self.player.levels()
         } else if let Some(c) = &mut self.cable {
             c.levels()
-        } else if self.player.loaded() {
-            self.player.levels()
         } else {
             self.meter.as_ref().map_or([0.; 40], Meter::levels)
         };
@@ -597,14 +784,13 @@ impl eframe::App for Studio {
         if let Some(p) = &mut self.preview {
             p.tick(ctx);
         }
-        if self.hidden
-            && ctx.input(|i| {
-                i.events
-                    .iter()
-                    .any(|e| matches!(e, Event::WindowFocused(true)))
-            })
-        {
+        if ctx.input(|i| {
+            i.events
+                .iter()
+                .any(|e| matches!(e, Event::WindowFocused(true)))
+        }) {
             self.hidden = false;
+            self.refresh_at = Some(Instant::now() + Duration::from_millis(350));
         }
         let size = ctx.content_rect().size() * ctx.zoom_factor();
         let zoom = (size.x / SIZE.x).min(size.y / SIZE.y).min(1.);

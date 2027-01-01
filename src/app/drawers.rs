@@ -57,7 +57,7 @@ impl Studio {
             Page::Languages => "Язык",
             Page::About => "О приложении",
             Page::Windows => "EQ Windows",
-            Page::Cable => "Виртуальное устройство",
+            Page::Cable => "Звук приложения",
         };
         label(ui, x, 37., o.t(title), 21., LIGHT, true);
         if icon(ui, left + 312., 17., "\u{E8BB}", 13., o.t("Закрыть"), CLEAR)
@@ -152,7 +152,7 @@ impl Studio {
                 ui,
                 rect(x, 555., 322., 34.),
                 if page == Page::Cable {
-                    "←  Equalizer APO"
+                    o.t("←  К EQ Windows")
                 } else {
                     o.t("←  В настройки")
                 },
@@ -172,14 +172,18 @@ impl Studio {
         let system = self.apo.is_some();
         let level = m.level(system);
         let risky = m.enabled && m.peak() + level as f64 > 0.;
-        let mode = if self.cable.is_some() {
-            "VB-CABLE"
+        let mode = if self.uncertain_apo {
+            o.t("Проверьте профиль APO")
+        } else if self.cable.is_some() {
+            o.t("Звук приложения")
         } else if system {
             o.t("EQ Windows")
         } else {
             o.t("EQ плеера")
         };
-        let desc = o.t(if risky {
+        let desc = o.t(if self.uncertain_apo {
+            "Обработка отключена"
+        } else if risky {
             "Высокое усиление"
         } else if system {
             "профиль Equalizer APO"
@@ -389,8 +393,10 @@ impl Studio {
         let o = self.settings.opts;
         let linked = self.apo.is_some();
         let cable = self.cable.is_some();
-        let status = if cable {
-            "VB-CABLE"
+        let status = if self.uncertain_apo {
+            "Проверьте профиль APO"
+        } else if cable {
+            "Виртуальное устройство"
         } else if linked {
             "Профиль подключён"
         } else if self.installed {
@@ -398,17 +404,89 @@ impl Studio {
         } else {
             "Equalizer APO не найден"
         };
-        label(ui, x, 74., o.t(status), 14., o.accent(), true);
-        text_block(ui,x,108.,322.,o.t("Выберите наушники или колонки в Device Selector. Перезагрузите ПК, если потребуется."),14.,LIGHT);
-        let key = if self.installed {
-            "Устройства воспроизведения"
+        label(ui, x, 76., o.t("Для всей системы"), 15., LIGHT, true);
+        if !cable {
+            self.system_controls(ui, x, status)?;
         } else {
-            "Установить Equalizer APO"
+            text_block(
+                ui,
+                x,
+                108.,
+                322.,
+                o.t("Перед настройкой APO остановите передачу звука через кабель."),
+                14.,
+                MUTED,
+            );
+        }
+        let y = if cable { 226. } else { 392. };
+        label(ui, x, y, o.t("Для одного приложения"), 15., LIGHT, true);
+        let app_hint = if self.uncertain_apo {
+            "Проверьте профиль APO"
+        } else if linked {
+            "Сначала отключите профиль APO."
+        } else if cable {
+            "Виртуальное устройство"
+        } else {
+            "Включите трек и выберите приложение. Sacred настроит выход через виртуальный кабель в Windows."
         };
-        if button(ui, rect(x, 183., 322., 42.), o.t(key), TILE, LIGHT) {
-            if self.installed {
-                platform::device_selector()?;
+        text_block(ui, x, y + 20., 322., o.t(app_hint), 13., MUTED);
+        if linked || self.uncertain_apo {
+            return Ok(());
+        }
+        let (bg, fg) = selected(cable, o.accent());
+        if button(
+            ui,
+            rect(x, y + 90., 322., 40.),
+            o.t(if cable {
+                "Управление звуком  ›"
             } else {
+                "Выбрать приложение  ›"
+            }),
+            bg,
+            fg,
+        ) {
+            if !cable {
+                self.scan_devices()?;
+            }
+            self.drawer = Some(Page::Cable);
+        }
+        Ok(())
+    }
+    fn system_controls(&mut self, ui: &mut Ui, x: f32, status: &str) -> Result<(), String> {
+        let o = self.settings.opts;
+        let linked = self.apo.is_some();
+        let enabled = self.settings.mix.enabled;
+        let state = if linked && !self.uncertain_apo && !enabled {
+            "Обработка отключена"
+        } else {
+            status
+        };
+        label(ui, x, 103., o.t(state), 13., o.accent(), true);
+        let hint = if self.uncertain_apo {
+            "Проверьте config.txt и нажмите «Проверить подключение»."
+        } else if linked {
+            "Звук всех приложений на выбранных выходах. Если эффекта нет, проверьте устройства и улучшения звука Windows."
+        } else if self.installed {
+            "Выберите наушники или колонки в Device Selector. Перезагрузите ПК, если потребуется."
+        } else {
+            "Виртуальный кабель не нужен. Установите Equalizer APO и выберите свои наушники или колонки в Device Selector."
+        };
+        text_block(ui, x, 124., 322., o.t(hint), 13., MUTED);
+        let key = if self.uncertain_apo {
+            "Проверить подключение"
+        } else if !self.installed {
+            "Установить Equalizer APO"
+        } else if !linked {
+            "Подключить профиль"
+        } else if !enabled {
+            "Включить обработку"
+        } else {
+            "Выключить обработку"
+        };
+        if button(ui, rect(x, 209., 322., 40.), o.t(key), o.accent(), BASE) {
+            if self.uncertain_apo {
+                self.detect()?;
+            } else if !self.installed {
                 self.ask(
                     "Equalizer APO 1.4.2",
                     format!(
@@ -419,165 +497,72 @@ impl Studio {
                     "Установить Equalizer APO",
                     Task::Install,
                 );
-            }
-        }
-        text_block(ui,x,255.,322.,o.t("Подключите профиль для обработки звука всех приложений на выбранных выходах. Проверьте, что в Windows включены улучшения звука."),14.,LIGHT);
-        if self.installed && !cable {
-            let (key, body, task) = if linked {
-                (
-                    "Отключить профиль",
-                    "Вернуться к обработке локальных файлов? Остальные фильтры APO сохранятся.",
-                    Task::Disconnect,
-                )
+            } else if linked {
+                self.edit(Mix {
+                    enabled: !enabled,
+                    master: 0,
+                    ..self.settings.mix
+                });
             } else {
-                (
-                    "Подключить профиль",
-                    "Сохранится резервная копия config.txt. Общее усиление начнётся с 0 дБ.",
-                    Task::Connect,
-                )
-            };
-            if button(ui, rect(x, 350., 322., 42.), o.t(key), o.accent(), BASE) {
                 self.ask(
                     key,
                     format!(
                         "{}\n{}",
                         o.t("Убавьте громкость и поставьте музыку на паузу."),
-                        o.t(body)
+                        o.t(
+                            "Сохранится резервная копия config.txt. Общее усиление начнётся с 0 дБ."
+                        )
                     ),
                     key,
-                    task,
+                    Task::Connect,
                 );
             }
         }
-        if button(
-            ui,
-            rect(x, 405., 322., 36.),
-            o.t("Проверить подключение"),
-            TILE,
-            LIGHT,
-        ) {
-            self.detect()?;
-        }
-        if button(
-            ui,
-            rect(x, 479., 322., 42.),
-            &format!("{}  ›", o.t("Виртуальное устройство")),
-            TILE,
-            o.accent(),
-        ) {
-            self.drawer = Some(Page::Cable);
-            if !cable && !linked {
-                self.scan_devices()?;
-            }
-        }
-        Ok(())
-    }
-    fn scan_devices(&mut self) -> Result<(), String> {
-        self.input = 0;
-        self.output = 0;
-        self.devices = Devices::scan()?;
-        Ok(())
-    }
-    fn virtual_device(&mut self, ui: &mut Ui, x: f32) -> Result<(), String> {
-        let o = self.settings.opts;
-        if self.apo.is_some() {
-            text_block(
+        if self.installed
+            && button(
                 ui,
-                x,
-                93.,
-                322.,
-                o.t("Сначала отключите профиль APO."),
-                14.,
-                LIGHT,
-            );
-            return Ok(());
-        }
-        let running = self.cable.is_some();
-        text_block(ui,x,73.,322.,o.t("В микшере Windows выберите CABLE Input как выход для Яндекс Музыки. Здесь укажите CABLE Output и свои наушники. Установите на обоих устройствах стерео, 48 000 Гц."),14.,LIGHT);
-        if button(
-            ui,
-            rect(x, 180., 322., 35.),
-            o.t("Микшер Windows"),
-            TILE,
-            LIGHT,
-        ) {
-            platform::open("ms-settings:apps-volume")?;
-        }
-        for (key, devices, idx, y) in [
-            ("Вход", &self.devices.inputs, &mut self.input, 230.),
-            ("Выход", &self.devices.outputs, &mut self.output, 301.),
-        ] {
-            label(ui, x, y + 8., o.t(key), 13., MUTED, true);
-            let value = devices.get(*idx).map_or("—", String::as_str);
-            let name = if devices.len() > 1 && !running {
-                format!("{value}  ↻")
-            } else {
-                value.to_string()
-            };
-            if button(ui, rect(x, y + 23., 322., 35.), &name, TILE, LIGHT)
-                && !running
-                && !devices.is_empty()
-            {
-                *idx = (*idx + 1) % devices.len();
-            }
-        }
-        if running {
-            if button(
-                ui,
-                rect(x, 389., 322., 38.),
-                o.t("Остановить"),
-                o.accent(),
-                BASE,
-            ) {
-                self.stop_cable();
-            }
-        } else {
-            if button(
-                ui,
-                rect(x, 389., 154., 38.),
-                o.t("Обновить список"),
+                rect(x, 261., 322., 36.),
+                o.t("Устройства воспроизведения"),
                 TILE,
                 LIGHT,
-            ) {
-                self.scan_devices()?;
-            }
-            let install = self.devices.inputs.is_empty();
-            if button(
-                ui,
-                rect(x + 166., 389., 156., 38.),
-                if install {
-                    "VB-CABLE  ↗"
-                } else {
-                    o.t("Подключить")
-                },
-                o.accent(),
-                BASE,
-            ) {
-                if install {
-                    platform::open("https://vb-audio.com/Cable/")?;
-                } else {
-                    self.ask(
-                        "VB-CABLE",
-                        format!(
-                            "{}\n{}",
-                            o.t("Убавьте громкость и поставьте музыку на паузу."),
-                            o.t("После выхода из плеера верните обычный выход в микшере Windows.")
-                        ),
-                        "Подключить",
-                        Task::StartCable,
-                    );
-                }
-            }
+            )
+        {
+            platform::device_selector()?;
         }
-        text_block(
-            ui,
-            x,
-            454.,
-            322.,
-            o.t("После выхода из плеера верните обычный выход в микшере Windows."),
-            13.,
-            MUTED,
-        );
+        if !self.uncertain_apo
+            && button(
+                ui,
+                rect(x, if self.installed { 304. } else { 261. }, 322., 32.),
+                o.t("Проверить подключение"),
+                CLEAR,
+                MUTED,
+            )
+        {
+            self.detect()?;
+        }
+        if linked
+            && !self.uncertain_apo
+            && button(
+                ui,
+                rect(x, 337., 322., 32.),
+                o.t("Отключить профиль"),
+                CLEAR,
+                MUTED,
+            )
+        {
+            self.ask(
+                "Отключить профиль",
+                format!(
+                    "{}\n{}",
+                    o.t("Убавьте громкость и поставьте музыку на паузу."),
+                    o.t(
+                        "Вернуться к обработке локальных файлов? Остальные фильтры APO сохранятся."
+                    )
+                ),
+                "Отключить профиль",
+                Task::Disconnect,
+            );
+        }
         Ok(())
     }
     pub(super) fn prompt(&mut self, ui: &mut Ui) {
@@ -611,7 +596,14 @@ impl Studio {
             Color32::from_rgb(205, 209, 222),
             406.,
         );
-        let h = (text.size().y + 137.).clamp(234., 570.);
+        let retry = matches!(d.task, Some(Task::RetryExit));
+        let mixer = matches!(
+            d.task,
+            Some(Task::StopCable { .. } | Task::RetryCable { .. } | Task::OpenMixer)
+        );
+        let recovery = matches!(d.task, Some(Task::RetryCable { .. }));
+        let extra = if retry || mixer { 40. } else { 0. };
+        let h = (text.size().y + 144. + extra).clamp(234. + extra, 570.);
         let y = (628. - h) * 0.5;
         p.rect(
             rect(310., y, 460., h),
@@ -631,6 +623,31 @@ impl Studio {
         );
         p.with_clip_rect(rect(337., y + 61., 408., h - 128.))
             .galley(pos2(337., y + 69.), text, LIGHT);
+        let mixer_click = mixer
+            && !matches!(d.task, Some(Task::OpenMixer))
+            && button(
+                ui,
+                rect(337., y + h - 104., if recovery { 195. } else { 406. }, 32.),
+                o.t("Микшер Windows"),
+                CLEAR,
+                MUTED,
+            );
+        let manual = recovery
+            && button(
+                ui,
+                rect(537., y + h - 104., 206., 32.),
+                o.t("Я вернул выход вручную"),
+                CLEAR,
+                MUTED,
+            );
+        let force = retry
+            && button(
+                ui,
+                rect(337., y + h - 104., 406., 32.),
+                o.t("Всё равно выйти"),
+                CLEAR,
+                MUTED,
+            );
         let cancel = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
             || (d.task.is_some()
                 && button(
@@ -647,7 +664,18 @@ impl Studio {
             o.accent(),
             BASE,
         );
-        if cancel || accept {
+        if mixer_click {
+            if let Err(e) = platform::open("ms-settings:apps-volume") {
+                self.error(e);
+            }
+        } else if manual {
+            let exiting = matches!(d.task, Some(Task::RetryCable { exit: true }));
+            self.dialog = None;
+            self.finish_stop(exiting);
+        } else if force {
+            self.dialog = None;
+            let _ = self.perform(Task::ForceExit);
+        } else if cancel || accept {
             let d = self.dialog.take().unwrap();
             if cancel {
                 if matches!(d.task, Some(Task::ResetMaster(_))) {
