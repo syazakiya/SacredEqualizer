@@ -7,6 +7,14 @@ pub const MUTED: Color32 = Color32::from_rgb(161, 169, 186);
 pub const LIGHT: Color32 = Color32::from_rgb(239, 241, 246);
 pub const CLEAR: Color32 = Color32::TRANSPARENT;
 pub const SIZE: Vec2 = vec2(1080., 628.);
+
+/// Schedule a timer against the UI clock. egui 0.33 subtracts predicted_dt
+/// from every delay, which otherwise turns near deadlines into immediate frames.
+pub fn repaint_after(ctx: &Context, delay: std::time::Duration) {
+    let prediction = ctx.input(|i| std::time::Duration::from_secs_f32(i.predicted_dt));
+    ctx.request_repaint_after(delay + prediction);
+}
+
 pub fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
     Rect::from_min_size(pos2(x, y), vec2(w, h))
 }

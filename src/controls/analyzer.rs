@@ -1,7 +1,8 @@
 use super::paint::{gradient, label, rect, rgb, signed, tint};
 use super::{Mix, Options};
-use egui::epaint::{Mesh, tessellator::Path};
+use egui::epaint::{Mesh, Vertex, tessellator::Path};
 use egui::{Color32, Painter, Vec2, pos2, vec2};
+use std::sync::Arc;
 use std::time::Duration;
 
 const TICK: f64 = 0.032;
@@ -52,6 +53,7 @@ impl Analyzer {
         if opts.visual == 2 {
             if self.last.take().is_some() {
                 self.bins.fill(Bin::default());
+                self.cache = None;
             }
             graph(p, opts, mix);
             return;
@@ -75,10 +77,10 @@ impl Analyzer {
         let step = 600. / count as f32;
         let active = self.bins.iter().any(|bin| bin.peak > 0.015);
         if active || samples.iter().any(|&sample| sample > 0.12) {
-            p.ctx()
-                .request_repaint_after(Duration::from_secs_f64(TICK - remainder));
+            crate::art::repaint_after(p.ctx(), Duration::from_secs_f64(TICK - remainder));
         }
         if !active {
+            self.cache = None;
             for i in 0..count {
                 let x = 240. + (i as f32 + 0.5) * step;
                 if dots {
@@ -98,46 +100,16 @@ impl Analyzer {
         if self.cache.as_ref().is_none_or(|cache| cache.key != key) {
             self.cache = Some(Columns::new(key, opts.accent()));
         }
-        let cache = self.cache.as_ref().unwrap();
-        let mut mesh = Mesh::default();
-        for i in 0..count {
-            let index = if dots { i / 2 } else { i };
-            let Bin {
-                mut level,
-                mut peak,
-                ..
-            } = self.bins[index];
-            if dots && i % 2 == 1 {
-                let right = self.bins[(index + 1).min(39)];
-                level = (level + right.level) * 0.5;
-                peak = (peak + right.peak) * 0.5;
-            }
-            let height = (level * ROWS as f32).round_ties_even() as usize;
-            if height == 0 && peak < 0.04 {
-                continue;
-            }
-            let origin = vec2(240. + step * i as f32, FLOOR);
-            append(&mut mesh, &cache.columns[height], origin);
-            if !dots && level > 0.48 {
-                append(
-                    &mut mesh,
-                    &cache.halo,
-                    origin - vec2(0., height as f32 * 5.),
-                );
-            }
-            let top = (peak * ROWS as f32).round_ties_even() * 5. + 4.;
-            append(&mut mesh, &cache.cap, origin - vec2(0., top));
-        }
-        p.add(mesh);
+        let cache = self.cache.as_mut().unwrap();
+        p.add(cache.frame(&self.bins, count, step));
     }
 }
 
-fn append(dest: &mut Mesh, src: &Mesh, offset: Vec2) {
-    let first = dest.vertices.len();
-    dest.append_ref(src);
-    for v in &mut dest.vertices[first..] {
-        v.pos += offset;
-    }
+#[derive(Clone, Copy, PartialEq)]
+struct Bar {
+    height: usize,
+    top: f32,
+    halo: bool,
 }
 
 // The matrix has only 28 distinct column shapes. Cache their tessellation,
@@ -147,9 +119,70 @@ struct Columns {
     columns: [Mesh; ROWS + 1],
     halo: Mesh,
     cap: Mesh,
+    bars: [Option<Bar>; 80],
+    mesh: Arc<Mesh>,
 }
 
 impl Columns {
+    fn frame(&mut self, bins: &[Bin; 40], count: usize, step: f32) -> Arc<Mesh> {
+        let dots = self.key.1;
+        let mut bars = [None; 80];
+        let mut vertices = 0;
+        let mut indices = 0;
+        let mut include = |part: &Mesh| {
+            vertices += part.vertices.len();
+            indices += part.indices.len();
+        };
+        for (i, bar) in bars[..count].iter_mut().enumerate() {
+            let index = if dots { i / 2 } else { i };
+            let Bin {
+                mut level,
+                mut peak,
+                ..
+            } = bins[index];
+            if dots && i % 2 == 1 {
+                let right = bins[(index + 1).min(39)];
+                level = (level + right.level) * 0.5;
+                peak = (peak + right.peak) * 0.5;
+            }
+            let height = (level * ROWS as f32).round_ties_even() as usize;
+            if height == 0 && peak < 0.04 {
+                continue;
+            }
+            let halo = !dots && level > 0.48;
+            let top = (peak * ROWS as f32).round_ties_even() * 5. + 4.;
+            *bar = Some(Bar { height, top, halo });
+            include(&self.columns[height]);
+            if halo {
+                include(&self.halo);
+            }
+            include(&self.cap);
+        }
+
+        // Different samples can still produce exactly the same visible rows.
+        if self.bars == bars {
+            return self.mesh.clone();
+        }
+        self.bars = bars;
+        // If egui still owns the previous frame, start fresh without copying it.
+        if Arc::get_mut(&mut self.mesh).is_none() {
+            self.mesh = Arc::default();
+        }
+        let mesh = Arc::get_mut(&mut self.mesh).unwrap();
+        reset_buffer(&mut mesh.vertices, vertices);
+        reset_buffer(&mut mesh.indices, indices);
+        for (i, bar) in bars[..count].iter().enumerate() {
+            let Some(bar) = bar else { continue };
+            let origin = vec2(240. + step * i as f32, FLOOR);
+            append(mesh, &self.columns[bar.height], origin);
+            if bar.halo {
+                append(mesh, &self.halo, origin - vec2(0., bar.height as f32 * 5.));
+            }
+            append(mesh, &self.cap, origin - vec2(0., bar.top));
+        }
+        self.mesh.clone()
+    }
+
     fn new(key: (usize, bool, f32), accent: Color32) -> Self {
         let (theme, dots, scale) = key;
         let (low, mid, high, cap_color) = if dots {
@@ -216,6 +249,8 @@ impl Columns {
                     }
                 }
             }
+            mesh.vertices.shrink_to_fit();
+            mesh.indices.shrink_to_fit();
             mesh
         });
         let mut halo = Mesh::default();
@@ -236,8 +271,28 @@ impl Columns {
             columns,
             halo,
             cap,
+            bars: [None; 80],
+            mesh: Arc::default(),
         }
     }
+}
+
+// Keep reusable storage for nearby heights, but release large buffers on fade-out.
+fn reset_buffer<T>(buffer: &mut Vec<T>, len: usize) {
+    if buffer.capacity() < len || buffer.capacity() > 2 * len {
+        *buffer = Vec::with_capacity(len);
+    } else {
+        buffer.clear();
+    }
+}
+
+fn append(dest: &mut Mesh, src: &Mesh, offset: Vec2) {
+    let first = dest.vertices.len() as u32;
+    dest.indices.extend(src.indices.iter().map(|i| i + first));
+    dest.vertices.extend(src.vertices.iter().map(|&v| Vertex {
+        pos: v.pos + offset,
+        ..v
+    }));
 }
 
 fn graph(p: &Painter, opts: &Options, mix: Mix) {
@@ -277,6 +332,113 @@ fn graph(p: &Painter, opts: &Options, mix: Mix) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switching_to_graph_releases_the_dot_mesh() {
+        let ctx = egui::Context::default();
+        crate::art::setup(&ctx, true);
+        let mut analyzer = Analyzer::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            let mut opts = Options {
+                visual: 1,
+                ..Options::default()
+            };
+            analyzer.show(&painter, &opts, Mix::default(), [1.; 40]);
+            assert!(analyzer.cache.is_some());
+            opts.visual = 2;
+            analyzer.show(&painter, &opts, Mix::default(), [0.; 40]);
+            assert!(analyzer.cache.is_none());
+        });
+    }
+
+    #[test]
+    fn frame_matches_translated_templates_in_draw_order() {
+        let mut bins = [Bin::default(); 40];
+        bins[0].level = 1.;
+        bins[0].peak = 1.;
+        bins[39] = bins[0];
+        bins[3].peak = 0.04; // Cap only; the two adjacent half-peaks stay hidden.
+        for dots in [false, true] {
+            let mut cache = Columns::new((0, dots, 1.25), rgb(0x8052ff));
+            let mut expected = Mesh::default();
+            let mut place = |part: &Mesh, x, y| {
+                let mut part = part.clone();
+                part.translate(vec2(x, y));
+                expected.append(part);
+            };
+            let mut bar = |x, height: usize, peak: usize| {
+                place(&cache.columns[height], x, FLOOR);
+                if !dots && height > 0 {
+                    place(&cache.halo, x, FLOOR - 5. * height as f32);
+                }
+                place(&cache.cap, x, FLOOR - 5. * peak as f32 - 4.);
+            };
+            bar(240., 27, 27);
+            if dots {
+                bar(247.5, 14, 14); // Interpolated 13.5 rounds to even.
+            }
+            bar(285., 0, 1);
+            if dots {
+                bar(817.5, 14, 14);
+            }
+            bar(825., 27, 27);
+            if dots {
+                bar(832.5, 27, 27);
+            }
+            let count = if dots { 80 } else { 40 };
+            let actual = cache.frame(&bins, count, 600. / count as f32);
+            assert_eq!(*actual, expected);
+        }
+    }
+
+    #[test]
+    fn identical_rows_share_a_frame_until_the_halo_or_peak_changes() {
+        let mut cache = Columns::new((3, false, 1.), Options::default().accent());
+        let mut bins = [Bin::default(); 40];
+        bins[0].level = 0.48;
+        bins[0].peak = 0.6;
+        let plain = cache.frame(&bins, 40, 15.);
+        bins[0].level = 0.479;
+        assert!(Arc::ptr_eq(&plain, &cache.frame(&bins, 40, 15.)));
+
+        bins[0].level = 0.481; // Still 13 rows, but above the halo threshold.
+        let lit = cache.frame(&bins, 40, 15.);
+        assert_eq!(
+            lit.vertices.len(),
+            plain.vertices.len() + cache.halo.vertices.len()
+        );
+        bins[0].peak = 0.7;
+        let raised = cache.frame(&bins, 40, 15.);
+        assert_ne!(raised.vertices.last(), lit.vertices.last());
+    }
+
+    #[test]
+    fn dot_buffers_fit_a_full_frame_and_are_reused_until_fade_out() {
+        let mut cache = Columns::new((0, true, 1.), Color32::WHITE);
+        let mut bins = [Bin::default(); 40];
+        for bin in &mut bins {
+            bin.level = 1.;
+            bin.peak = 1.;
+        }
+        let full = cache.frame(&bins, 80, 7.5);
+        assert_eq!(full.vertices.capacity(), full.vertices.len());
+        assert_eq!(full.indices.capacity(), full.indices.len());
+        let vertices = full.vertices.as_ptr();
+        let indices = full.indices.as_ptr();
+        drop(full);
+
+        bins[0].level = 0.9;
+        let shorter = cache.frame(&bins, 80, 7.5);
+        assert_eq!(shorter.vertices.as_ptr(), vertices);
+        assert_eq!(shorter.indices.as_ptr(), indices);
+        drop(shorter);
+
+        bins.fill(Bin::default());
+        let empty = cache.frame(&bins, 80, 7.5);
+        assert_eq!(empty.vertices.capacity(), 0);
+        assert_eq!(empty.indices.capacity(), 0);
+    }
 
     #[test]
     fn peak_holds_for_five_ticks_then_decays_to_silence() {

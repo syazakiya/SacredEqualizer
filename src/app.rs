@@ -165,7 +165,7 @@ pub struct Studio {
     last_page: Page,
     dialog: Option<Dialog>,
     tray: Option<Tray>,
-    hidden: bool,
+    minimized: bool,
     quitting: bool,
     force_exit: bool,
     allow: bool,
@@ -198,7 +198,10 @@ impl Studio {
             controls: Controls::default(),
             player: Player::new(),
             media: live.then(Media::new),
-            meter: live.then(Meter::new),
+            meter: live.then(|| {
+                let ctx = ctx.clone();
+                Meter::new(move || ctx.request_repaint())
+            }),
             apo: None,
             uncertain_apo: false,
             cable: None,
@@ -220,7 +223,7 @@ impl Studio {
             } else {
                 None
             },
-            hidden: false,
+            minimized: false,
             quitting: false,
             force_exit: false,
             allow: false,
@@ -619,6 +622,18 @@ impl Studio {
         }
         Ok(())
     }
+    fn pending_apply(&self) -> Option<Instant> {
+        if matches!(self.job, Some((Job::UninstallApo, _)))
+            || matches!(
+                self.dialog.as_ref().and_then(|d| d.task.as_ref()),
+                Some(Task::RetryExit)
+            )
+        {
+            None
+        } else {
+            self.apply_at
+        }
+    }
     fn tick(&mut self) -> Result<(), String> {
         let now = Instant::now();
         if self.refresh_at.is_some_and(|at| now >= at) {
@@ -666,13 +681,7 @@ impl Studio {
                 }
             }
         }
-        if self.apply_at.is_some_and(|t| now >= t)
-            && !matches!(self.job, Some((Job::UninstallApo, _)))
-            && !matches!(
-                self.dialog.as_ref().and_then(|d| d.task.as_ref()),
-                Some(Task::RetryExit)
-            )
-        {
+        if self.pending_apply().is_some_and(|t| now >= t) {
             self.flush()?;
         }
         if self.save_at.is_some_and(|t| now >= t) {
@@ -796,12 +805,7 @@ impl Studio {
                 self.error(e);
                 return;
             }
-            self.hidden = self.tray.is_some();
-            ui.ctx().send_viewport_cmd(if self.hidden {
-                Window::Visible(false)
-            } else {
-                Window::Minimized(true)
-            });
+            ui.ctx().send_viewport_cmd(Window::Minimized(true));
         }
         if icon(ui, 1032., 4., "\u{E8BB}", 12., o.t("Закрыть"), CLEAR) {
             self.close(ui.ctx());
@@ -813,7 +817,7 @@ impl Studio {
         self.header(ui);
         let levels = if self.preview.is_some() {
             Preview::signal()
-        } else if o.visual == 2 || self.hidden {
+        } else if o.visual == 2 {
             [0.; 40]
         } else if self.player.loaded() && !self.player.feeds_cable() {
             self.player.levels()
@@ -842,11 +846,59 @@ impl Studio {
             self.error(e);
         }
     }
+
+    fn schedule(&self, ctx: &Context) {
+        // The analyzer schedules its own next tick while bars are moving.
+        // Keep only the transport and background work on a periodic timer.
+        let poll = if self.player.loaded() || self.cable.is_some() || self.job.is_some() {
+            Some(if self.minimized { 100 } else { 32 })
+        } else if !self.minimized {
+            Some(120)
+        } else {
+            None
+        };
+        let now = Instant::now();
+        let next = [
+            poll.map(|ms| now + Duration::from_millis(ms)),
+            self.pending_apply(),
+            self.save_at,
+            self.refresh_at,
+            self.feedback.map(|(t, _)| t),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        if let Some(next) = next {
+            repaint_after(ctx, next.saturating_duration_since(now));
+        }
+    }
 }
 impl eframe::App for Studio {
-    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+    fn raw_input_hook(&mut self, _: &Context, input: &mut RawInput) {
+        // egui uses the GPU texture limit as the width of its font atlas.
+        // This fixed-size UI only uploads glyphs and 128 px album covers.
+        if let Some(side) = &mut input.max_texture_side {
+            *side = (*side).min(2048);
+        }
+    }
+
+    fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        if self.minimized != minimized {
+            self.minimized = minimized;
+            if self.tray.is_some() {
+                crate::tray::taskbar_button(frame, !minimized);
+            }
+            if minimized {
+                self.cover = None;
+                self.controls = Controls::default();
+            }
+        }
         if self.quitting || ctx.input(|i| i.viewport().close_requested()) {
             self.close(ctx);
+            if self.minimized && !self.quitting {
+                crate::tray::show(ctx);
+            }
             return;
         }
         if let Some(p) = &mut self.preview {
@@ -857,23 +909,30 @@ impl eframe::App for Studio {
                 .iter()
                 .any(|e| matches!(e, Event::WindowFocused(true)))
         }) {
-            self.hidden = false;
             self.refresh_at = Some(Instant::now() + Duration::from_millis(350));
         }
-        let size = ctx.content_rect().size() * ctx.zoom_factor();
-        let zoom = (size.x / SIZE.x).min(size.y / SIZE.y).min(1.);
-        if zoom > 0.2 && (zoom - ctx.zoom_factor()).abs() > 0.002 {
-            ctx.set_zoom_factor(zoom);
-        }
+        let had_dialog = self.dialog.is_some();
         if let Err(e) = self.tick() {
             self.error(e);
         }
-        let active = !self.hidden && !self.player.loaded();
+        let active = !self.minimized && !self.player.loaded();
         if let Some(r) = &self.media {
             r.active(active);
         }
         if let Some(m) = &self.meter {
             m.active(active && self.settings.opts.visual != 2 && self.cable.is_none());
+        }
+        if self.minimized {
+            if !had_dialog && self.dialog.is_some() {
+                crate::tray::show(ctx);
+            }
+            self.schedule(ctx);
+            return;
+        }
+        let size = ctx.content_rect().size() * ctx.zoom_factor();
+        let zoom = (size.x / SIZE.x).min(size.y / SIZE.y).min(1.);
+        if zoom > 0.2 && (zoom - ctx.zoom_factor()).abs() > 0.002 {
+            ctx.set_zoom_factor(zoom);
         }
         let busy = self.job.is_some();
         let modal = self.dialog.is_some();
@@ -901,12 +960,6 @@ impl eframe::App for Studio {
                 self.drawers(ui);
                 self.prompt(ui);
             });
-        ctx.request_repaint_after(Duration::from_millis(if self.hidden {
-            150
-        } else if busy || self.settings.opts.visual != 2 {
-            32
-        } else {
-            120
-        }));
+        self.schedule(ctx);
     }
 }

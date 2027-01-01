@@ -25,16 +25,28 @@ impl Harness {
         self.now += 0.04;
         self.app.save_at = None;
         self.app.unsaved = false;
-        let raw = RawInput {
+        self.render(RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SIZE)),
             time: Some(self.now),
             events,
             focused: true,
             ..Default::default()
-        };
-        let _ = self.ctx.run(raw, |ctx| {
-            self.app.update(ctx, &mut eframe::Frame::_new_kittest())
         });
+    }
+    fn render(&mut self, raw: RawInput) -> FullOutput {
+        self.ctx.run(raw, |ctx| {
+            self.app.update(ctx, &mut eframe::Frame::_new_kittest())
+        })
+    }
+    fn minimized_frame(&mut self, minimized: bool) -> FullOutput {
+        self.now += 0.15;
+        let mut raw = RawInput {
+            time: Some(self.now),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SIZE)),
+            ..Default::default()
+        };
+        raw.viewports.get_mut(&ViewportId::ROOT).unwrap().minimized = Some(minimized);
+        self.render(raw)
     }
     fn click(&mut self, x: f32, y: f32) {
         let pos = pos2(x, y);
@@ -49,6 +61,116 @@ impl Harness {
         }
         self.frame(vec![]);
     }
+}
+
+#[test]
+fn repaint_budget_idle_and_minimized() {
+    let mut h = Harness::new();
+    for minimized in [false, true, false] {
+        for _ in 0..4 {
+            h.minimized_frame(minimized);
+        }
+        let out = h.minimized_frame(minimized);
+        let delay = out.viewport_output[&ViewportId::ROOT].repaint_delay;
+        if minimized {
+            assert!(out.shapes.is_empty(), "a minimized EQ must skip drawing");
+            assert_eq!(delay, Duration::MAX, "idle tray must wait for an event");
+        } else {
+            assert!(!out.shapes.is_empty());
+            assert_eq!(delay, Duration::from_millis(120));
+        }
+    }
+}
+
+#[test]
+fn repaint_budget_active_spectrum_waits_for_tick_even_on_fast_displays() {
+    let ctx = Context::default();
+    setup(&ctx, true);
+    let mut controls = Controls::default();
+    let settings = Settings::default();
+    let mut render = |time| {
+        let raw = RawInput {
+            time: Some(time),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SIZE)),
+            ..Default::default()
+        };
+        ctx.run(raw, |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                controls.show(ui, settings.mix, &settings.opts, Preview::signal(), "");
+            });
+        })
+        .viewport_output[&ViewportId::ROOT]
+            .repaint_delay
+    };
+    for i in 0..8 {
+        render(i as f64 * 0.032);
+    }
+    // A pointer event 22 ms after the last tick leaves 10 ms, which is
+    // shorter than egui's predicted frame. It must not cause a repaint loop.
+    let delay = render(7. * 0.032 + 0.022);
+    assert!(
+        (Duration::from_millis(9)..=Duration::from_millis(11)).contains(&delay),
+        "{delay:?}"
+    );
+}
+
+#[test]
+fn minimized_still_services_apo_steps_and_close_confirmation() {
+    let mut h = Harness::new();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.txt"), b"# temporary").unwrap();
+    let high = Mix {
+        bass: 24,
+        ..Mix::default()
+    };
+    h.app.apo = Some(Apo::connect(dir.path(), high).unwrap());
+    h.app.settings.mix = Mix::default();
+    h.app.apply_at = Some(Instant::now());
+    let out = h.minimized_frame(true);
+    let next = h.app.apo.as_ref().unwrap().current();
+    assert!(next.enabled && (1..24).contains(&next.bass));
+    assert!(h.app.apply_at.is_some());
+    assert!(out.viewport_output[&ViewportId::ROOT].repaint_delay <= Duration::from_millis(100));
+    std::fs::write(dir.path().join("config.txt"), b"# conflict").unwrap();
+    let mut raw = RawInput::default();
+    let viewport = raw.viewports.get_mut(&ViewportId::ROOT).unwrap();
+    viewport.minimized = Some(true);
+    viewport.events.push(ViewportEvent::Close);
+    let out = h.render(raw);
+    let commands = &out.viewport_output[&ViewportId::ROOT].commands;
+    assert!(commands.contains(&Window::CancelClose));
+    assert!(commands.contains(&Window::Minimized(false)));
+    assert!(h.app.dialog.is_some());
+}
+
+#[test]
+fn minimized_can_wake_for_a_finished_job_without_periodic_painting() {
+    let mut h = Harness::new();
+    for _ in 0..4 {
+        h.minimized_frame(true);
+    }
+    let (send, recv) = std::sync::mpsc::channel();
+    let job = thread::spawn(move || recv.recv().unwrap());
+    h.app.job = Some((Job::CableDownload, job));
+    let out = h.minimized_frame(true);
+    assert!(out.shapes.is_empty());
+    assert_eq!(
+        out.viewport_output[&ViewportId::ROOT].repaint_delay,
+        Duration::from_millis(100)
+    );
+    send.send(Err("test error".into())).unwrap();
+    let start = Instant::now();
+    while !h.app.job.as_ref().unwrap().1.is_finished() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        thread::yield_now();
+    }
+    let out = h.minimized_frame(true);
+    assert!(
+        out.viewport_output[&ViewportId::ROOT]
+            .commands
+            .contains(&Window::Minimized(false))
+    );
+    assert_eq!(h.app.dialog.as_ref().unwrap().body, "test error");
 }
 
 #[test]

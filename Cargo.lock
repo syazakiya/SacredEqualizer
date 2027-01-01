@@ -3108,6 +3108,7 @@ dependencies = [
  "eframe",
  "egui",
  "image",
+ "raw-window-handle",
  "rfd",
  "rodio",
  "rustfft",

@@ -38,14 +38,8 @@ pub struct Meter {
     latest: Arc<Latest>,
 }
 
-impl Default for Meter {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Meter {
-    pub fn new() -> Self {
+    pub fn new(wake: impl Fn() + Send + 'static) -> Self {
         let (tx, rx) = mpsc::channel();
         let latest = Arc::new(Mutex::new(None));
         let output = latest.clone();
@@ -55,7 +49,7 @@ impl Meter {
                 if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok() {
                     while let Ok(on) = rx.recv() {
                         if on {
-                            monitor(&rx, &output);
+                            monitor(&rx, &output, &wake);
                             *output.lock().unwrap() = None;
                         }
                     }
@@ -134,7 +128,7 @@ fn endpoint(devices: &IMMDeviceEnumerator) -> Result<(IMMDevice, Vec<u16>)> {
     }
 }
 
-fn monitor(rx: &Receiver<bool>, latest: &Latest) {
+fn monitor(rx: &Receiver<bool>, latest: &Latest, wake: &dyn Fn()) {
     let mut retry = Retry::default();
     loop {
         let devices = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) };
@@ -142,7 +136,7 @@ fn monitor(rx: &Receiver<bool>, latest: &Latest) {
             && let Ok((device, id)) = endpoint(&devices)
             && retry.can_open(&id, Instant::now())
         {
-            let result = capture(&devices, &device, rx, latest, &mut retry);
+            let result = capture(&devices, &device, rx, latest, &mut retry, wake);
             *latest.lock().unwrap() = None;
             match result {
                 Ok(End::Disabled) => return,
@@ -172,6 +166,7 @@ fn capture(
     rx: &Receiver<bool>,
     latest: &Latest,
     retry: &mut Retry,
+    wake: &dyn Fn(),
 ) -> Result<End> {
     let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None)? };
     let format = unsafe {
@@ -221,9 +216,15 @@ fn capture(
         }
         match format.drain(&stream, &mut fft) {
             Ok(Some(true)) => {
+                let resumed = last_signal.is_none();
                 last_signal = Some(now);
                 let bars = fft.levels();
                 *latest.lock().unwrap() = Some((now, bars));
+                // Wake the idle UI on the first packet. During playback the
+                // analyzer keeps its own clock, independent of WASAPI buffers.
+                if resumed {
+                    wake();
+                }
             }
             Ok(Some(false)) => {
                 last_signal = None;
