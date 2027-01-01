@@ -81,6 +81,7 @@ pub struct Settings {
     pub favorite: Option<Mix>,
     pub opts: Options,
     pub output: Option<Pin>,
+    pub programs: Vec<String>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -89,6 +90,7 @@ impl Default for Settings {
             favorite: None,
             opts: Options::default(),
             output: None,
+            programs: Vec::new(),
         }
     }
 }
@@ -161,11 +163,22 @@ impl Settings {
             language: CODES.iter().position(|&s| s == at(5)).unwrap_or(1),
             reduce_motion: false,
         };
+        let output = rows.next().and_then(Pin::parse);
+        let mut programs: Vec<String> = Vec::new();
+        for path in rows.filter_map(|row| row.strip_prefix("app\t")) {
+            if std::path::Path::new(path).is_absolute()
+                && !path.contains(char::is_control)
+                && !programs.iter().any(|p| p.eq_ignore_ascii_case(path))
+            {
+                programs.push(path.to_owned());
+            }
+        }
         Ok(Self {
             mix,
             favorite,
             opts,
-            output: rows.next().and_then(Pin::parse),
+            output,
+            programs,
         })
     }
     fn snapshot(&self, linked: bool) -> String {
@@ -187,7 +200,7 @@ impl Settings {
         };
         let curve = |mix: Mix| if mix.legacy_bass { "shelf" } else { "punch" };
         let o = self.opts;
-        format!(
+        let mut text = format!(
             "{}\r\n{}\r\n{},{},{},{},{},{},{drive},{},{},{}\r\n{mode}\r\n{}",
             m.encode(),
             self.favorite.map(|s| s.encode()).unwrap_or_default(),
@@ -201,7 +214,14 @@ impl Settings {
             curve(m),
             m.held_db,
             self.output.as_ref().map(Pin::encode).unwrap_or_default()
-        )
+        );
+        for program in &self.programs {
+            if !program.contains(char::is_control) {
+                text.push_str("\r\napp\t");
+                text.push_str(program);
+            }
+        }
+        text
     }
     pub fn backup_unreadable() -> io::Result<()> {
         let dir = Self::folder()?;
@@ -278,6 +298,22 @@ mod tests {
             assert_eq!(restored.mix.master, 0);
         }
         assert!(Pin::parse("render\t\tSpeaker").is_none());
+    }
+
+    #[test]
+    fn selections_are_preferences_only_and_do_not_restore_processing() {
+        let mut settings = Settings::default();
+        settings.programs.extend([
+            r"C:\Программы\Music.exe".into(),
+            r"D:\test\music.exe".into(),
+        ]);
+        settings.mix.master = 48;
+        settings.opts.warnings = false;
+        let text = settings.snapshot(true) + "\r\napp\td:\\test\\Music.exe\r\napp\tbad";
+        let saved = Settings::parse(&text).unwrap();
+        assert_eq!(saved.programs, settings.programs);
+        assert!(!saved.mix.enabled && !saved.opts.warnings && saved.output.is_none());
+        assert_eq!(saved.mix.master, 0);
     }
 
     #[test]

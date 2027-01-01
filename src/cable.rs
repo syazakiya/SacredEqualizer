@@ -29,6 +29,7 @@ fn err(e: impl ToString) -> String {
 }
 
 pub struct Endpoint {
+    pub id: String,
     pub name: String,
     pub device: Device,
 }
@@ -40,19 +41,17 @@ pub struct Devices {
 impl Devices {
     pub fn scan() -> Result<Self, String> {
         let host = cpal::default_host();
-        let (mut inputs, mut outputs): (Vec<_>, Vec<_>) = host
-            .output_devices()
+        let (mut inputs, mut outputs): (Vec<_>, Vec<_>) = crate::routing::render_list()
             .map_err(err)?
-            .filter_map(|device| {
-                Some(Endpoint {
-                    name: device.description().ok()?.name().to_owned(),
-                    device,
-                })
+            .into_iter()
+            .filter_map(|(id, name)| {
+                let device = host.device_by_id(&cpal::DeviceId::new(cpal::HostId::Wasapi, &id))?;
+                Some(Endpoint { id, name, device })
             })
             .partition(|d| is_cable(&d.name));
         inputs.sort_by_key(|d| !vb_cable(&d.name));
         if let Ok((default, _)) = crate::routing::default_render() {
-            outputs.sort_by_key(|d| !d.device.id().is_ok_and(|id| id.id() == default));
+            outputs.sort_by_key(|d| d.id != default);
         }
         Ok(Self { inputs, outputs })
     }
@@ -67,6 +66,8 @@ pub struct Cable {
     failed: Arc<AtomicBool>,
     signal: Arc<AtomicU32>,
     pub source: Device,
+    pub source_id: String,
+    permitted: Arc<AtomicBool>,
 }
 impl Cable {
     pub fn start(input: &Endpoint, output: &Endpoint, mix: Mix) -> Result<Self, String> {
@@ -94,11 +95,19 @@ impl Cable {
             }
         };
         let mut buffer = Buffered::new(a.sample_rate(), rate);
+        // Start silent. No samples from before the routing transaction may
+        // enter a selected-app mix. Revocation is final for this stream.
+        let permitted = Arc::new(AtomicBool::new(false));
+        let receiving = permitted.clone();
+        let sending = permitted.clone();
         let queue = buffer.data.clone();
         let capture = src
             .build_input_stream(
                 a.config(),
                 move |data: &[f32], _| {
+                    if !receiving.load(Ordering::Acquire) {
+                        return;
+                    }
                     for pair in data.as_chunks::<2>().0 {
                         queue.force_push(*pair);
                     }
@@ -118,6 +127,10 @@ impl Cable {
             .build_output_stream(
                 b.config(),
                 move |data: &mut [f32], _| {
+                    if !sending.load(Ordering::Acquire) {
+                        data.fill(0.);
+                        return;
+                    }
                     buffer.begin_block();
                     let mut audible = false;
                     if dsp.ready()
@@ -153,9 +166,17 @@ impl Cable {
             failed,
             signal,
             source: src.clone(),
+            source_id: input.id.clone(),
+            permitted,
             rate,
             spectrum: Spectrum::new(rate),
         })
+    }
+    pub fn permit(&self) {
+        self.permitted.store(true, Ordering::Release);
+    }
+    pub fn silence(&self) {
+        self.permitted.store(false, Ordering::Release);
     }
     pub fn take_failure(&self) -> bool {
         self.failed.swap(false, Ordering::AcqRel)

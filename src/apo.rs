@@ -12,6 +12,7 @@ use winreg::{
     enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY},
 };
 
+pub(crate) mod access;
 mod config;
 mod files;
 mod profile;
@@ -138,6 +139,47 @@ impl Apo {
 
     pub fn unchanged(&self, other: &Self) -> bool {
         self.dir == other.dir && self.profile == other.profile && self.config == other.config
+    }
+
+    pub fn verify_bypass(&self) -> Result<(), String> {
+        if !self.linked
+            || self.current.enabled
+            || !self
+                .profile
+                .split(|&b| b == b'\n')
+                .all(|line| line.is_empty() || line.starts_with(b"#"))
+        {
+            return Err("Сначала выключите общий EQ. Профиль останется подключён.".into());
+        }
+        let dir = files::directory(&self.dir)?;
+        let _config = files::verify(&dir.join(CONFIG), Some(&self.config), false)?;
+        files::verify(&dir.join(PROFILE), Some(&self.profile), false)?;
+        Ok(())
+    }
+
+    pub fn missing_reader(&self) -> bool {
+        self.linked
+            && files::verify(&self.dir.join(PROFILE), Some(&self.profile), false)
+                .ok()
+                .flatten()
+                .is_some_and(|file| access::missing_reader(&file).unwrap_or(false))
+    }
+
+    // User-confirmed repair. Only a verified, inactive profile may receive
+    // the LocalService read grant. No other Windows settings are changed.
+    pub fn repair_reader(&mut self) -> Result<(), String> {
+        if !self.missing_reader() {
+            return Err("Проверьте профиль APO".into());
+        }
+        self.bypass()?;
+        let _writer = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = files::directory(&self.dir)?;
+        let _config = files::verify(&dir.join(CONFIG), Some(&self.config), false)?;
+        let path = dir.join(PROFILE);
+        let file = files::repair_handle(&path, &self.profile)?;
+        access::repair(&file).map_err(|e| e.to_string())?;
+        file.set_modified(std::time::SystemTime::now())
+            .map_err(|e| e.to_string())
     }
 
     /// Old releases could load the VST even at zero or leave an uncapped

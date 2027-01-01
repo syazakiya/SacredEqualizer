@@ -9,9 +9,10 @@ use crate::{
     output::{Effects, Output, Pin, Watch},
     platform,
     player::Player,
-    routing::{self, AudioApp, Route},
+    routing::{self, AudioApp, Routes},
     settings::Settings,
     tray::Tray,
+    update,
 };
 use egui::{Context, ViewportCommand as Window, *};
 use std::{
@@ -21,6 +22,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod apps;
 mod devices;
 mod drawers;
 #[cfg(test)]
@@ -47,6 +49,9 @@ enum Task {
     Edit(Mix),
     ResetMaster(Mix),
     Reapply,
+    RepairReader,
+    DownloadUpdate(update::Release),
+    Restart(update::Download),
     Install,
     UninstallApo,
     DownloadCable,
@@ -59,7 +64,6 @@ enum Task {
     StartCable,
     StopCable { exit: bool },
     RetryCable { exit: bool },
-    OpenMixer,
     RetryExit,
     ForceExit,
 }
@@ -83,6 +87,8 @@ pub struct Preview {
     installed: bool,
     intro: bool,
     unplugged: bool,
+    missing_cable: bool,
+    reader_preview: bool,
     uninstall_prompt: bool,
     started: Instant,
     requested: bool,
@@ -96,10 +102,10 @@ impl Preview {
         let page = match mode {
             Some("settings") => Some(Page::Settings),
             Some("presets") => Some(Page::Presets),
-            Some("windows" | "windows-installed" | "uninstall") => Some(Page::Windows),
+            Some("windows" | "windows-installed" | "uninstall" | "repair") => Some(Page::Windows),
             Some("about") => Some(Page::About),
             Some("outputs" | "unplugged") => Some(Page::Outputs),
-            Some("cable") => Some(Page::Cable),
+            Some("cable" | "apps" | "apps-missing") => Some(Page::Cable),
             _ => None,
         };
         Some(Self {
@@ -107,10 +113,19 @@ impl Preview {
             page,
             installed: matches!(
                 mode,
-                Some("windows-installed" | "uninstall" | "effects-off" | "outputs" | "unplugged")
+                Some(
+                    "windows-installed"
+                        | "uninstall"
+                        | "effects-off"
+                        | "outputs"
+                        | "unplugged"
+                        | "repair"
+                )
             ),
             intro: mode == Some("intro"),
             unplugged: mode == Some("unplugged"),
+            missing_cable: mode == Some("apps-missing"),
+            reader_preview: mode == Some("repair"),
             uninstall_prompt: mode == Some("uninstall"),
             started: Instant::now(),
             requested: false,
@@ -168,10 +183,13 @@ pub struct Studio {
     apo: Option<Apo>,
     installed: bool,
     uncertain_apo: bool,
+    reader_missing: bool,
     cable: Option<Cable>,
-    route: Option<Route>,
+    routes: Option<Routes>,
+    before_apps: Option<(Mix, Option<Apo>)>,
+    guard_at: Option<Instant>,
+    recovering: bool,
     apps: Vec<AudioApp>,
-    app_index: usize,
     manual_choice: bool,
     sessions_failed: bool,
     refresh_at: Option<Instant>,
@@ -195,6 +213,8 @@ pub struct Studio {
     route_revision: u64,
     sent_until: Option<Instant>,
     job: Option<(Job, JoinHandle<Result<(), String>>)>,
+    update_job: Option<JoinHandle<Result<update::Response, String>>>,
+    restart: Option<update::Download>,
 }
 impl Studio {
     pub fn new(ctx: &Context, icon_data: IconData, preview: Option<Preview>) -> Self {
@@ -254,10 +274,13 @@ impl Studio {
             }),
             apo: None,
             uncertain_apo: false,
+            reader_missing: false,
             cable: None,
-            route: None,
+            routes: None,
+            before_apps: None,
+            guard_at: None,
+            recovering: false,
             apps: Vec::new(),
-            app_index: 0,
             manual_choice: false,
             sessions_failed: false,
             refresh_at: None,
@@ -287,6 +310,8 @@ impl Studio {
             route_revision: 0,
             sent_until: None,
             job: None,
+            update_job: None,
+            restart: None,
         };
         if let Err(e) = loaded {
             s.error(e);
@@ -297,12 +322,22 @@ impl Studio {
         if s.preview.as_ref().is_some_and(|p| p.uninstall_prompt) {
             s.ask_uninstall();
         }
+        if s.preview.as_ref().is_some_and(|p| p.reader_preview) {
+            s.reader_missing = true;
+        }
         if s.preview.as_ref().is_some_and(|p| p.unplugged) {
             s.settings.output = Some(Pin {
                 id: "offline".into(),
                 name: "Наушники Bluetooth".into(),
             });
             s.selected = Output::default();
+        }
+        if !live && drawer == Some(Page::Cable) {
+            s.apps = ["Spotify", "Discord", "chrome", "Яндекс Музыка", "Telegram"]
+                .into_iter()
+                .map(|name| AudioApp::offline(&format!(r"C:\Demo\{name}.exe")))
+                .collect();
+            s.settings.programs = vec![s.apps[0].path().into(), s.apps[3].path().into()];
         }
         if s.dialog.is_none()
             && ((live && !s.settings.opts.reduce_motion)
@@ -390,7 +425,9 @@ impl Studio {
                         | Task::Toggle
                         | Task::Master
                         | Task::Connect
+                        | Task::StartCable
                         | Task::Reapply
+                        | Task::RepairReader
                 )
             )
         {
@@ -431,6 +468,9 @@ impl Studio {
         if self.uncertain_apo {
             return Some("Проверьте профиль APO");
         }
+        if self.reader_missing && self.cable.is_none() {
+            return Some("Восстановить доступ APO");
+        }
         // The shared profile also affects the default device, even when
         // the local player is pinned to a different endpoint.
         self.endpoint.warning().or_else(|| self.selected.warning())
@@ -464,6 +504,7 @@ impl Studio {
                 return Err(e);
             }
         };
+        self.reader_missing = profile.as_ref().is_some_and(Apo::missing_reader);
         if let Some(p) = &profile {
             if !was_uncertain
                 && self
@@ -494,6 +535,7 @@ impl Studio {
         Ok(())
     }
     fn leave_system_eq(&mut self) {
+        self.reader_missing = false;
         self.apply_at = None;
         self.apo = None;
         self.settings.mix = Mix {
@@ -508,12 +550,14 @@ impl Studio {
     }
     fn sync_audio(&mut self) {
         let m = self.settings.mix;
-        if let Some(c) = &self.cable {
+        if let Some(c) = &self.cable
+            && !self.recovering
+        {
             c.apply(m);
         }
         // Player checks its actual output before bypassing local DSP for a cable.
         self.player.set_mix(
-            if self.apo.is_some() || self.uncertain_apo {
+            if self.apo.is_some() || self.uncertain_apo || self.cable.is_some() {
                 Mix {
                     enabled: false,
                     ..Mix::default()
@@ -584,7 +628,19 @@ impl Studio {
         Ok(())
     }
     fn edit(&mut self, mut m: Mix) {
+        if self.recovering {
+            self.request_stop(false);
+            return;
+        }
         let current = self.settings.mix;
+        if self.reader_missing
+            && self.apo.is_some()
+            && m.enabled
+            && !(m.master == 0 && current.master > 0)
+        {
+            self.ask_repair();
+            return;
+        }
         if !m.enabled || !current.enabled {
             m.master = 0;
         }
@@ -628,6 +684,10 @@ impl Studio {
         }
     }
     fn release_headroom(&mut self) -> Result<(), String> {
+        if self.reader_missing && self.apo.is_some() {
+            self.ask_repair();
+            return Ok(());
+        }
         self.flush()?;
         let mut m = self.settings.mix;
         if m.enabled && m.held_db > 0 {
@@ -681,6 +741,10 @@ impl Studio {
             Task::UninstallApo,
         );
     }
+    fn ask_repair(&mut self) {
+        let o = self.settings.opts;
+        self.ask("Восстановить доступ APO", format!("{}\n\n{}",o.t("Убавьте громкость и поставьте музыку на паузу."),o.t("Sacred выключит EQ, сбросит Master до 0 дБ и разрешит LOCAL SERVICE только чтение SacredEqualizer.txt. Включите EQ вручную после проверки.")), "Применить",Task::RepairReader);
+    }
     fn toggle_master(&mut self) {
         if self.apo.is_none() {
             return;
@@ -709,8 +773,10 @@ impl Studio {
                 | Task::Skip(_)
                 | Task::Toggle
                 | Task::Reapply
+                | Task::RepairReader
                 | Task::Master
                 | Task::Connect
+                | Task::StartCable
         ) || matches!(task, Task::Edit(m) if m.enabled)
         {
             let revision = self.route_revision;
@@ -720,6 +786,13 @@ impl Studio {
             }
         }
         if matches!(task, Task::Open(_) | Task::Skip(_) | Task::Toggle) {
+            if self
+                .cable
+                .as_ref()
+                .is_some_and(|c| c.source_id.eq_ignore_ascii_case(&self.selected.id))
+            {
+                return Err(routing::BUSY.into());
+            }
             if self.selected.id.is_empty() {
                 return Err("Нет устройства вывода.".into());
             }
@@ -728,6 +801,27 @@ impl Studio {
             }
         }
         match task {
+            Task::DownloadUpdate(release) if self.cable.is_none() => {
+                self.update_job = Some(thread::spawn(move || release.download()));
+            }
+            Task::Restart(download) if self.cable.is_none() => {
+                self.restart = Some(download);
+                self.quitting = true;
+            }
+            Task::RepairReader
+                if self.reader_missing && !self.uncertain_apo && self.cable.is_none() =>
+            {
+                self.apply_at = None;
+                self.allow = false;
+                let profile = self.apo.as_mut().ok_or("Профиль не подключён")?;
+                let result = profile.repair_reader();
+                self.settings.mix = profile.current();
+                self.reader_missing = profile.missing_reader();
+                self.sync_audio();
+                self.dirty();
+                result?;
+                self.drawer = Some(Page::Windows);
+            }
             Task::Reapply => {
                 if let Some(reason) = self.boost_blocker() {
                     return Err(reason.into());
@@ -758,6 +852,7 @@ impl Studio {
                     ..self.settings.mix
                 };
                 let profile = Apo::connect(&dir, m)?;
+                self.reader_missing = profile.missing_reader();
                 self.settings.mix = profile.current();
                 self.apo = Some(profile);
                 self.sync_audio();
@@ -804,72 +899,9 @@ impl Studio {
             Task::Open(paths) => self.player.open(paths)?,
             Task::Skip(d) => self.player.skip(d)?,
             Task::Toggle => self.player.toggle()?,
-            Task::StartCable if self.apo.is_none() && self.cable.is_none() => {
-                self.detect()?;
-                if self.dialog.is_some() {
-                    // Leave a newly discovered system boost reset prompt intact.
-                    return Ok(());
-                }
-                if self.apo.is_some() || self.uncertain_apo {
-                    return Err("Сначала отключите профиль APO.".into());
-                }
-                let (Some(a), Some(b)) = (
-                    self.devices.inputs.get(self.input),
-                    self.devices.outputs.get(self.output),
-                ) else {
-                    return Err("Проверьте выбранные устройства.".into());
-                };
-                let m = Mix {
-                    master: 0,
-                    enabled: true,
-                    auto: true,
-                    drive_version: 0,
-                    ..self.settings.mix
-                };
-                let cable = Cable::start(a, b, m)?;
-                // Start listening before redirecting anything. When Windows declines
-                // the request, keep the cable live for the manual mixer fallback.
-                let route = if self.app_index > 0 {
-                    let app = self
-                        .apps
-                        .get(self.app_index - 1)
-                        .ok_or("Перезапустите музыку и обновите список.")?;
-                    Route::connect(app.clone(), &a.name).map(Some)
-                } else {
-                    Ok(None)
-                };
-                self.cable = Some(cable);
-                self.settings.mix = m;
-                self.sync_audio();
-                self.dirty();
-                match route {
-                    Ok(saved) => self.route = saved,
-                    Err(routing::ConnectError::MissingApp) => {
-                        self.finish_stop(false);
-                        self.scan_devices()?;
-                        return Err("Перезапустите музыку и обновите список.".into());
-                    }
-                    Err(routing::ConnectError::Manual) => {
-                        self.app_index = 0;
-                        self.ask(
-                            "Звук приложения",
-                            self.settings
-                                .opts
-                                .t("Выберите кабель для приложения в микшере Windows.")
-                                .into(),
-                            "Микшер Windows",
-                            Task::OpenMixer,
-                        );
-                    }
-                    Err(routing::ConnectError::Rollback(saved)) => {
-                        self.route = Some(saved);
-                        self.request_stop(false);
-                    }
-                }
-            }
+            Task::StartCable if self.cable.is_none() => self.start_apps()?,
             Task::StopCable { exit } => self.finish_stop(exit),
             Task::RetryCable { exit } => self.request_stop(exit),
-            Task::OpenMixer => platform::open("ms-settings:apps-volume")?,
             Task::RetryExit => self.quitting = true,
             Task::ForceExit => {
                 self.force_exit = true;
@@ -916,6 +948,25 @@ impl Studio {
     }
     fn tick(&mut self) -> Result<(), String> {
         let now = Instant::now();
+        if self.dialog.is_none()
+            && self
+                .update_job
+                .as_ref()
+                .is_some_and(|job| job.is_finished())
+        {
+            let response = self
+                .update_job
+                .take()
+                .unwrap()
+                .join()
+                .map_err(|_| "Не удалось обновить")??;
+            let o = self.settings.opts;
+            match response {
+                update::Response::Current => self.dialog=Some(Dialog { title:o.t("Проверить обновления").into(),body:o.t("Установлена актуальная версия.").into(),ok:o.t("Понятно").into(),task:None,allow:false }),
+                update::Response::Available(r) => self.ask("Обновить",o.t("Доступна версия {0}").replace("{0}",&r.tag),"Обновить",Task::DownloadUpdate(r)),
+                update::Response::Ready(download) => self.ask("Обновление готово",format!("{}\n\n{}",o.t("Убавьте громкость и поставьте музыку на паузу."),o.t("Версия {0} проверена. Перезапустить Sacred Equalizer для установки? Локальное воспроизведение остановится. Настройки и пресеты сохранятся.").replace("{0}",&download.release.tag)),"Перезапустить",Task::Restart(download)),
+            }
+        }
         let events = self
             .watch
             .as_ref()
@@ -936,9 +987,7 @@ impl Studio {
                 && self.cable.is_none()
             {
                 match self.drawer {
-                    Some(Page::Cable) if self.apo.is_none() && !self.uncertain_apo => {
-                        self.scan_devices()?
-                    }
+                    Some(Page::Cable) if self.media.is_some() => self.scan_devices()?,
                     // NSIS can hand off to a second process. Recheck on return
                     // from that wizard or from Windows Apps settings as well.
                     Some(Page::Windows) => self.detect()?,
@@ -982,7 +1031,16 @@ impl Studio {
         if self.sent_until.is_some_and(|t| now >= t) {
             self.sent_until = None;
         }
-        if self.cable.as_ref().is_some_and(Cable::take_failure) {
+        if self.guard_at.is_some_and(|at| now >= at) && !self.recovering {
+            self.guard_at = Some(now + Duration::from_millis(300));
+            if let Err(error) = self.check_isolation() {
+                self.request_stop(false);
+                if self.dialog.is_none() {
+                    return Err(error);
+                }
+            }
+        }
+        if !self.recovering && self.cable.as_ref().is_some_and(Cable::take_failure) {
             self.request_stop(false);
             if self.dialog.is_none() {
                 return Err("Проверьте выбранные устройства.".into());
@@ -992,11 +1050,19 @@ impl Studio {
     }
     fn request_stop(&mut self, exit: bool) {
         let o = self.settings.opts;
-        if let Some(route) = &self.route {
-            if let Err(e) = route.restore() {
+        if let Some(routes) = &mut self.routes {
+            self.guard_at = None;
+            self.recovering = true;
+            if let Some(c) = &self.cable {
+                c.silence();
+            }
+            self.settings.mix.enabled = false;
+            self.settings.mix.master = 0;
+            if let Err(e) = routes.restore() {
+                let message = format!("{}\n\n{}", routes.pending_names(), o.t(&e));
                 self.ask(
-                    "Звук приложения",
-                    o.t(&e).into(),
+                    "EQ для приложений",
+                    message,
                     "Повторить",
                     Task::RetryCable { exit },
                 );
@@ -1008,9 +1074,16 @@ impl Studio {
         }
     }
     fn finish_stop(&mut self, exit: bool) {
-        self.route = None;
+        self.routes = None;
         self.cable = None;
+        self.guard_at = None;
+        self.recovering = false;
+        if let Some((before, apo)) = self.before_apps.take() {
+            self.settings.mix = before;
+            self.apo = apo;
+        }
         self.settings.mix.master = 0;
+        self.allow = false;
         self.sync_audio();
         self.dirty();
         self.quitting = exit;
@@ -1046,10 +1119,22 @@ impl Studio {
             let _ = self.save();
             let _ = self.bypass_on_exit();
         }
+        if let Some(download) = self.restart.take()
+            && let Err(error) = download.restart()
+        {
+            ctx.send_viewport_cmd(Window::CancelClose);
+            self.quitting = false;
+            if let Some(profile) = &self.apo {
+                self.settings.mix = profile.current();
+            }
+            self.error(error);
+            return;
+        }
         self.quitting = true;
         ctx.send_viewport_cmd(Window::Close);
     }
     fn exit_error(&mut self, ctx: &Context, key: &str, error: String) {
+        self.restart = None;
         ctx.send_viewport_cmd(Window::CancelClose);
         self.ask(
             "Не удалось выполнить действие",
@@ -1087,6 +1172,19 @@ impl Studio {
         label(ui, 52., 22., "Sacred Equalizer", 15., LIGHT, true);
         label(ui, 177., 22., env!("CARGO_PKG_VERSION"), 11., MUTED, false);
         self.output_button(ui);
+        if self.cable.is_some() && self.drawer.is_none() {
+            let text = format!(
+                "{}  ·  {}  ›",
+                o.t("EQ для приложений"),
+                self.routes.as_ref().map_or_else(
+                    || o.t("Микшер Windows").to_owned(),
+                    |r| r.apps.len().to_string()
+                )
+            );
+            if button(ui, rect(506., 9., 292., 30.), &text, CLEAR, o.accent()) {
+                self.drawer = Some(Page::Cable);
+            }
+        }
         if self.installed
             && self.cable.is_none()
             && self.drawer.is_none()
@@ -1101,7 +1199,10 @@ impl Studio {
                 Color32::from_rgb(255, 176, 119),
             ) {
                 self.drawer = Some(
-                    if self.endpoint.warning().is_none() && self.selected.warning().is_some() {
+                    if !self.reader_missing
+                        && self.endpoint.warning().is_none()
+                        && self.selected.warning().is_some()
+                    {
                         Page::Outputs
                     } else {
                         Page::Windows
@@ -1131,6 +1232,7 @@ impl Studio {
         let o = self.settings.opts;
         self.header(ui);
         let levels = if self.intro_until.is_some()
+            || self.update_job.is_some()
             || (self.selected.id.is_empty() && self.cable.is_none())
         {
             [0.; 40]
@@ -1138,10 +1240,10 @@ impl Studio {
             Preview::signal()
         } else if o.visual == 2 {
             [0.; 40]
-        } else if self.player.loaded() && !self.player.feeds_cable() {
-            self.player.levels()
         } else if let Some(c) = &mut self.cable {
             c.levels()
+        } else if self.player.loaded() {
+            self.player.levels()
         } else {
             self.meter.as_ref().map_or([0.; 40], Meter::levels)
         };
@@ -1188,6 +1290,7 @@ impl Studio {
         let poll = if (self.player.loaded() && !self.player.waiting())
             || self.cable.is_some()
             || self.job.is_some()
+            || self.update_job.is_some()
         {
             Some(if self.minimized { 100 } else { 32 })
         } else if !self.minimized {
@@ -1256,6 +1359,11 @@ impl eframe::App for Studio {
             }
         }
         let had_dialog = self.dialog.is_some();
+        if self.update_job.is_some()
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            self.update_job = None;
+        }
         if let Err(e) = self.tick() {
             self.error(e);
         }
@@ -1296,7 +1404,7 @@ impl eframe::App for Studio {
         if zoom > 0.2 && (zoom - ctx.zoom_factor()).abs() > 0.002 {
             ctx.set_zoom_factor(zoom);
         }
-        let busy = self.job.is_some() || self.intro_until.is_some();
+        let busy = self.job.is_some() || self.intro_until.is_some() || self.update_job.is_some();
         let modal = self.dialog.is_some();
         let open = self.drawer.is_some();
         if !busy

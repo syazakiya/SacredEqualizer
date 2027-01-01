@@ -16,6 +16,7 @@ mod routing;
 mod settings;
 mod spectrum;
 mod tray;
+mod update;
 
 fn main() -> eframe::Result {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -24,7 +25,8 @@ fn main() -> eframe::Result {
     }
     let preview = app::Preview::parse(&args);
     let _instance = if preview.is_none() {
-        let Some(lock) = platform::single_instance() else {
+        let Some(lock) = platform::single_instance(args.len() == 1 && args[0] == "--after-update")
+        else {
             return Ok(());
         };
         Some(lock)

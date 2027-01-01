@@ -29,6 +29,7 @@ impl Studio {
         let ui = &mut panel;
         if self.dialog.is_some()
             || self.job.is_some()
+            || self.update_job.is_some()
             || self.drawer.is_none()
             || self.preview.is_some()
         {
@@ -47,7 +48,6 @@ impl Studio {
         );
         let back = match page {
             Page::Settings | Page::Presets | Page::Outputs => None,
-            Page::Cable => Some(Page::Windows),
             _ => Some(Page::Settings),
         };
         let x = left + 24.;
@@ -58,7 +58,7 @@ impl Studio {
             Page::About => "О приложении",
             Page::Windows => "EQ Windows",
             Page::Outputs => "Выход плеера",
-            Page::Cable => "Звук приложения",
+            Page::Cable => "EQ для приложений",
         };
         label(ui, x, 37., o.t(title), 21., LIGHT, true);
         if icon(ui, left + 312., 17., "\u{E8BB}", 13., o.t("Закрыть"), CLEAR)
@@ -123,20 +123,33 @@ impl Studio {
                     MUTED,
                     false,
                 );
+                if button(
+                    ui,
+                    rect(x, 194., 322., 40.),
+                    o.t("Проверить обновления"),
+                    o.accent(),
+                    BASE,
+                ) && self.media.is_some()
+                {
+                    if self.cable.is_some() {
+                        self.error("Сначала остановите EQ для приложений.".into());
+                    } else {
+                        self.update_job = Some(thread::spawn(update::check));
+                    }
+                }
                 for (y, key, url) in [
                     (
-                        194.,
+                        248.,
                         "Проект на GitHub  ↗",
                         "https://github.com/syazakiya/SacredEqualizer",
                     ),
                     (
-                        248.,
+                        302.,
                         "Релизы оригинального проекта",
                         "https://github.com/syazakiya/SacredEqualizer/releases",
                     ),
                 ] {
-                    let (bg, fg) = selected(y > 200., o.accent());
-                    if button(ui, rect(x, y, 322., 40.), o.t(key), bg, fg)
+                    if button(ui, rect(x, y, 322., 40.), o.t(key), TILE, LIGHT)
                         && let Err(e) = platform::open(url)
                     {
                         self.error(e);
@@ -145,7 +158,7 @@ impl Studio {
                 text_block(
                     ui,
                     x,
-                    312.,
+                    366.,
                     322.,
                     "Onest · SIL Open Font License 1.1\nEqualizer APO · GNU GPL v2+\nVB-CABLE · VB-Audio",
                     13.,
@@ -157,11 +170,7 @@ impl Studio {
             && button(
                 ui,
                 rect(x, 555., 322., 34.),
-                if page == Page::Cable {
-                    o.t("←  К EQ Windows")
-                } else {
-                    o.t("←  В настройки")
-                },
+                o.t("←  В настройки"),
                 TILE,
                 LIGHT,
             )
@@ -274,22 +283,36 @@ impl Studio {
             12.,
             MUTED,
         );
-        label(ui, x, 407., o.t("Основной цвет"), 13., MUTED, true);
+        label(ui, x, 386., o.t("Основной цвет"), 13., MUTED, true);
         for (i, color) in COLORS.into_iter().enumerate() {
-            let r = rect(x + i as f32 * 47., 427., 39., 26.);
+            let r = rect(x + i as f32 * 47., 402., 39., 26.);
             if button(ui, r, if o.theme == i { "✓" } else { "" }, color, BASE) {
                 self.settings.opts.theme = i;
             }
         }
         if button(
             ui,
-            rect(x, 490., 322., 36.),
+            rect(x, 448., 322., 34.),
             &toggle("Предупреждения о громкости:", o.warnings),
             TILE,
             if o.warnings { o.accent() } else { MUTED },
         ) {
             self.settings.opts.warnings = !o.warnings;
             self.allow = false;
+        }
+        let apps = format!(
+            "{}  ·  {}  ›",
+            o.t("EQ для приложений"),
+            if self.cable.is_some() {
+                o.t("вкл.")
+            } else {
+                "Beta"
+            }
+        );
+        if button(ui, rect(x, 494., 322., 34.), &apps, TILE, o.accent())
+            && let Err(e) = self.open_apps()
+        {
+            self.error(e);
         }
         if button(
             ui,
@@ -402,7 +425,7 @@ impl Studio {
     }
     fn windows(&mut self, ui: &mut Ui, x: f32) -> Result<(), String> {
         let o = self.settings.opts;
-        let linked = self.apo.is_some();
+        let linked = self.apo.is_some() || self.preview.as_ref().is_some_and(|p| p.reader_preview);
         let cable = self.cable.is_some();
         let status = if self.uncertain_apo {
             "Проверьте профиль APO"
@@ -436,15 +459,15 @@ impl Studio {
         } else {
             392.
         };
-        label(ui, x, y, o.t("Для одного приложения"), 15., LIGHT, true);
+        label(ui, x, y, o.t("EQ для приложений"), 15., LIGHT, true);
         let app_hint = if self.uncertain_apo {
             "Проверьте профиль APO"
         } else if linked {
-            "Сначала отключите профиль APO."
+            "Откройте «EQ для приложений» в настройках."
         } else if cable {
             "Виртуальное устройство"
         } else {
-            "Включите трек и выберите приложение. Sacred настроит выход через виртуальный кабель в Windows."
+            "Только отмеченные программы. Для браузера — все вкладки."
         };
         text_block(ui, x, y + 20., 322., o.t(app_hint), 13., MUTED);
         if linked
@@ -478,21 +501,18 @@ impl Studio {
             o.t(if cable {
                 "Управление звуком  ›"
             } else {
-                "Выбрать приложение  ›"
+                "EQ для приложений"
             }),
             bg,
             fg,
         ) {
-            if !cable {
-                self.scan_devices()?;
-            }
-            self.drawer = Some(Page::Cable);
+            self.open_apps()?;
         }
         Ok(())
     }
     fn system_controls(&mut self, ui: &mut Ui, x: f32, status: &str) -> Result<(), String> {
         let o = self.settings.opts;
-        let linked = self.apo.is_some();
+        let linked = self.apo.is_some() || self.preview.as_ref().is_some_and(|p| p.reader_preview);
         let enabled = self.settings.mix.enabled;
         let state = if linked && !self.uncertain_apo && !enabled {
             "Обработка отключена"
@@ -510,9 +530,11 @@ impl Studio {
         line(ui, area, &output, bold(12.), LIGHT, false);
         ui.interact(area, ui.id().with("output"), Sense::hover())
             .on_hover_text(&output);
-        let warning = self.installed.then(|| self.endpoint.warning()).flatten();
+        let warning = self.installed.then(|| self.boost_blocker()).flatten();
         let hint = if self.uncertain_apo {
             "Проверьте config.txt и нажмите «Проверить подключение»."
+        } else if self.reader_missing {
+            "У аудиослужбы может не быть доступа к профилю. Полосы сохраняются, но звук не меняется."
         } else if self.installed && self.endpoint.effects == Effects::Disabled {
             "Эффекты Windows выключены. Убавьте громкость и проверьте «Улучшения звука» для этого выхода."
         } else if self.installed && self.endpoint.effects == Effects::Missing {
@@ -534,6 +556,8 @@ impl Studio {
         text_block(ui, x, 140., 322., o.t(hint), 12., color);
         let key = if self.uncertain_apo {
             "Проверить подключение"
+        } else if self.reader_missing {
+            "Восстановить доступ APO"
         } else if !self.installed {
             "Установить Equalizer APO"
         } else if !linked {
@@ -546,6 +570,8 @@ impl Studio {
         if button(ui, rect(x, 209., 322., 40.), o.t(key), o.accent(), BASE) {
             if self.uncertain_apo {
                 self.detect()?;
+            } else if self.reader_missing {
+                self.ask_repair();
             } else if !self.installed {
                 self.ask(
                     "Equalizer APO 1.4.2",
@@ -638,7 +664,10 @@ impl Studio {
     }
     pub(super) fn prompt(&mut self, ui: &mut Ui) {
         let o = self.settings.opts;
-        if self.job.is_some() || self.intro_until.is_some() {
+        if self.job.is_some()
+            || self.intro_until.is_some()
+            || (self.update_job.is_some() && self.dialog.is_none())
+        {
             ui.painter().rect_filled(
                 rect(0., 0., 1080., 628.),
                 0.,
@@ -670,7 +699,7 @@ impl Studio {
         let retry = matches!(d.task, Some(Task::RetryExit));
         let mixer = matches!(
             d.task,
-            Some(Task::StopCable { .. } | Task::RetryCable { .. } | Task::OpenMixer)
+            Some(Task::StopCable { .. } | Task::RetryCable { .. })
         );
         let recovery = matches!(d.task, Some(Task::RetryCable { .. }));
         let extra = if retry || mixer { 40. } else { 0. };
@@ -695,7 +724,6 @@ impl Studio {
         p.with_clip_rect(rect(337., y + 61., 408., h - 128.))
             .galley(pos2(337., y + 69.), text, LIGHT);
         let mixer_click = mixer
-            && !matches!(d.task, Some(Task::OpenMixer))
             && button(
                 ui,
                 rect(337., y + h - 104., if recovery { 195. } else { 406. }, 32.),

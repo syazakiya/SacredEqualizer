@@ -16,8 +16,9 @@ use std::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_WRITE_ATTRIBUTES,
-    GetFileInformationByHandle, MOVEFILE_WRITE_THROUGH, MoveFileExW, ReplaceFileW,
+    FILE_GENERIC_READ, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_WRITE_ATTRIBUTES,
+    FileRenameInfoEx, GetFileInformationByHandle, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    ReplaceFileW, SetFileInformationByHandle, WRITE_DAC,
 };
 
 #[derive(Clone, Copy)]
@@ -68,10 +69,10 @@ pub(super) fn directory(dir: &Path) -> Result<PathBuf, String> {
 }
 
 fn open(path: &Path, replacing: bool) -> io::Result<Option<(File, Vec<u8>)>> {
-    open_checked(path, replacing, false)
+    open_checked(path, replacing, 0)
 }
 
-fn open_checked(path: &Path, replacing: bool, notify: bool) -> io::Result<Option<(File, Vec<u8>)>> {
+fn open_checked(path: &Path, replacing: bool, extra: u32) -> io::Result<Option<(File, Vec<u8>)>> {
     let mut options = OpenOptions::new();
     options
         .read(true)
@@ -81,8 +82,8 @@ fn open_checked(path: &Path, replacing: bool, notify: bool) -> io::Result<Option
         options
             .access_mode(FILE_GENERIC_READ | DELETE)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
-    } else if notify {
-        options.access_mode(FILE_GENERIC_READ | FILE_WRITE_ATTRIBUTES);
+    } else if extra != 0 {
+        options.access_mode(FILE_GENERIC_READ | extra);
     }
     let mut file = match options.open(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -118,13 +119,53 @@ fn open_checked(path: &Path, replacing: bool, notify: bool) -> io::Result<Option
 
 pub(super) fn notify(path: &Path, expected: &[u8]) -> Result<(), String> {
     retry(path, Retry::Bypass, || {
-        match open_checked(path, false, true)? {
+        match open_checked(path, false, FILE_WRITE_ATTRIBUTES)? {
             Some((file, bytes)) if bytes == expected => file.set_modified(SystemTime::now()),
             _ => Err(io::Error::other(
                 "Файл изменился. Проверьте подключение заново.",
             )),
         }
     })
+}
+
+pub(super) fn repair_handle(path: &Path, expected: &[u8]) -> Result<File, String> {
+    retry(path, Retry::Normal, || {
+        match open_checked(path, false, WRITE_DAC | FILE_WRITE_ATTRIBUTES)? {
+            Some((file, data)) if data == expected => Ok(file),
+            _ => Err(io::Error::other(
+                "Файл изменился. Проверьте подключение заново.",
+            )),
+        }
+    })
+}
+
+fn publish_profile(original: &File, staged: &File, path: &Path) -> io::Result<()> {
+    super::access::copy(original, staged)?;
+    let name = wide(path);
+    let len = size_of::<FILE_RENAME_INFO>() + name.len() * 2;
+    let mut storage = vec![0usize; len.div_ceil(size_of::<usize>())];
+    let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    // NTFS: replace while retaining our verification handle on the old file.
+    // No copy fallback, no second lookup of the staged file, no ~RF*.TMP.
+    unsafe {
+        (*info).Anonymous.Flags = 1 | 2; // REPLACE_IF_EXISTS | POSIX_SEMANTICS
+        (*info).FileNameLength = ((name.len() - 1) * 2) as u32;
+        let start = storage
+            .as_mut_ptr()
+            .cast::<u8>()
+            .add(std::mem::offset_of!(FILE_RENAME_INFO, FileName));
+        std::ptr::copy_nonoverlapping(name.as_ptr(), start.cast(), name.len());
+        if SetFileInformationByHandle(
+            staged.as_raw_handle(),
+            FileRenameInfoEx,
+            info.cast(),
+            len as u32,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn read(path: &Path) -> Result<Option<Vec<u8>>, String> {
@@ -236,10 +277,7 @@ pub(super) fn write_with(
     };
     let src = wide(&staged.0);
     let dst = wide(path);
-    // ReplaceFileW with a null backup creates a ~RF*.TMP inside the watched
-    // directory. Put its backup beside the staged file, as in WPF 2.1.11.
-    let backup = (staged.0.parent() != path.parent()).then(|| staged.0.with_extension("rollback"));
-    let backup_name = backup.as_deref().map(wide);
+    let outside = staged.0.parent() != path.parent();
     // Each attempt re-reads the expected old file. On first creation the move
     // must fail if another writer won the race. ReplaceFile preserves the ACL.
     retry(path, mode, || {
@@ -249,7 +287,11 @@ pub(super) fn write_with(
                 "Файл изменился. Проверьте подключение заново.",
             ));
         }
-        let staged_bytes = open(&staged.0, false);
+        let staged_bytes = open_checked(
+            &staged.0,
+            false,
+            if outside { DELETE | WRITE_DAC } else { 0 },
+        );
         if !matches!(staged_bytes, Ok(Some((_, ref bytes))) if bytes == data) {
             if let Err(e) = staged_bytes
                 && matches!(e.raw_os_error(), Some(32 | 33))
@@ -260,18 +302,15 @@ pub(super) fn write_with(
             staged.0.clear();
             return Err(io::Error::other("Временный файл изменился."));
         }
+        if outside && let Some((old, _)) = &existing {
+            let (file, _) = staged_bytes?.ok_or(io::ErrorKind::NotFound)?;
+            return publish_profile(old, &file, path);
+        }
         drop(staged_bytes);
         // SAFETY: both paths are NUL-terminated UTF-16 and remain live for the call.
         let ok = unsafe {
             if existing.is_some() {
-                ReplaceFileW(
-                    dst.as_ptr(),
-                    src.as_ptr(),
-                    backup_name.as_ref().map_or(null(), |p| p.as_ptr()),
-                    0,
-                    null(),
-                    null(),
-                )
+                ReplaceFileW(dst.as_ptr(), src.as_ptr(), null(), 0, null(), null())
             } else {
                 MoveFileExW(src.as_ptr(), dst.as_ptr(), MOVEFILE_WRITE_THROUGH)
             }
@@ -283,8 +322,5 @@ pub(super) fn write_with(
         }
     })?;
     staged.0.clear();
-    if let Some(backup) = backup {
-        let _ = fs::remove_file(backup);
-    }
     Ok(())
 }

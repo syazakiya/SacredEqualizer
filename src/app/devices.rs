@@ -2,7 +2,7 @@ use super::drawers::selected as selected_color;
 use super::*;
 use crate::cable::{Endpoint, same};
 
-fn choice(ui: &mut Ui, area: Rect, labels: &[String], index: &mut usize, locked: bool) {
+pub(super) fn choice(ui: &mut Ui, area: Rect, labels: &[String], index: &mut usize, locked: bool) {
     let Some(current) = labels.get(*index) else {
         return;
     };
@@ -45,7 +45,7 @@ fn choice(ui: &mut Ui, area: Rect, labels: &[String], index: &mut usize, locked:
             }
         });
 }
-fn names(list: &[Endpoint]) -> Vec<String> {
+pub(super) fn names(list: &[Endpoint]) -> Vec<String> {
     list.iter()
         .enumerate()
         .map(|(i, d)| {
@@ -266,34 +266,27 @@ impl Studio {
         }
         Ok(())
     }
-    fn vb_download(&mut self) {
+    pub(super) fn vb_download(&mut self) {
         self.ask("VB-CABLE · VB-Audio",format!("download.vb-audio.com · ZIP · 1.3 MB\n\n{}",self.settings.opts.t("Распакуйте ZIP. Запустите VBCABLE_Setup_x64.exe от администратора, нажмите Install Driver и перезагрузите ПК.")),"Скачать VB-CABLE",Task::DownloadCable);
     }
     pub(super) fn scan_devices(&mut self) -> Result<(), String> {
+        if self.media.is_none() || self.cable.is_some() {
+            return Ok(());
+        }
         let devices = Devices::scan()?;
         self.input = preserve(self.devices.inputs.get(self.input), &devices.inputs);
         self.output = preserve(self.devices.outputs.get(self.output), &devices.outputs);
         self.devices = devices;
         let apps = routing::sessions();
         self.sessions_failed = apps.is_err();
-        let apps = apps.unwrap_or_default();
-        let previous = self.app_index.checked_sub(1).and_then(|i| self.apps.get(i));
-        // Only suggest Yandex Music automatically; never silently pick a different app.
-        self.app_index = apps
-            .iter()
-            .position(|a| {
-                !self.manual_choice
-                    && previous.map_or_else(|| a.yandex_music(), |old| old.same_program(a))
-            })
-            .map_or(0, |i| i + 1);
-        self.apps = apps;
+        self.apps = apps.unwrap_or_default();
         Ok(())
     }
-    pub(super) fn virtual_device(&mut self, ui: &mut Ui, x: f32) -> Result<(), String> {
+    pub(super) fn manual_device(&mut self, ui: &mut Ui, x: f32) -> Result<(), String> {
         let o = self.settings.opts;
         let running = self.cable.is_some();
         let preview = self.preview.is_some();
-        if self.apo.is_some() || self.uncertain_apo {
+        if self.apo.as_ref().is_some_and(|p| p.current().enabled) || self.uncertain_apo {
             let key = if self.uncertain_apo {
                 "Проверьте профиль APO"
             } else {
@@ -304,13 +297,9 @@ impl Studio {
         }
         let mut inputs = names(&self.devices.inputs);
         let mut outputs = names(&self.devices.outputs);
-        let mut apps = vec![o.t("Вручную через микшер Windows").to_owned()];
-        apps.extend(self.apps.iter().map(|a| a.name().to_owned()));
         if preview {
             inputs.push("CABLE Input (VB-Audio Virtual Cable)".into());
             outputs.extend(["Динамики (Realtek(R) Audio)".into(), "USB Audio".into()]);
-            apps.push("Яндекс Музыка".into());
-            self.app_index = 1;
         }
         if inputs.is_empty() || outputs.is_empty() {
             let missing = inputs.is_empty();
@@ -379,26 +368,21 @@ impl Studio {
             self.scan_devices()?;
             return Ok(());
         }
-        let before = self.app_index;
-        choice(
+        label(
             ui,
-            rect(x, 98., 322., 36.),
-            &apps,
-            &mut self.app_index,
-            running,
+            x,
+            114.,
+            o.t("Вручную через микшер Windows"),
+            13.,
+            LIGHT,
+            true,
         );
-        let manual = self.app_index == 0;
-        if before != self.app_index {
-            self.manual_choice = manual;
-        }
         text_block(
             ui,
             x,
             145.,
             322.,
-            o.t(if running && !manual {
-                "При остановке Sacred вернёт прежний выход."
-            } else if running {
+            o.t(if running {
                 "Верните обычный выход в микшере Windows."
             } else if self.sessions_failed {
                 "Список приложений недоступен. Используйте микшер Windows."
@@ -443,18 +427,12 @@ impl Studio {
             return Ok(());
         };
         let signal = self.cable.as_ref().is_some_and(Cable::signal);
-        let key = match (running, signal, manual) {
-            (true, true, _) => "Кабель получает звук",
-            (true, false, true) => {
-                "Микшер Windows → приложение → Вывод → {0}. Общий выход не меняйте."
-            }
-            (true, false, false) => {
-                "Ждём звук. Включите трек заново. Если тишина, проверьте выход в микшере Windows."
-            }
-            (false, _, true) => {
+        let key = match (running, signal) {
+            (true, true) => "Кабель получает звук",
+            (true, false) => "Микшер Windows → приложение → Вывод → {0}. Общий выход не меняйте.",
+            (false, _) => {
                 "Сначала подключите кабель. Затем выберите его для приложения в микшере Windows."
             }
-            _ => "Sacred переключит выход приложения. Для браузера это затронет все вкладки.",
         };
         text_block(
             ui,
@@ -467,20 +445,14 @@ impl Studio {
         );
         let action = if running {
             "Остановить"
-        } else if manual {
-            "Подключить кабель"
         } else {
-            "Подключить приложение"
+            "Подключить кабель"
         };
         if button(ui, rect(x, 436., 322., 40.), o.t(action), o.accent(), BASE) {
             if running {
                 self.request_stop(false);
             } else {
-                let details = if manual {
-                    format!("{cable} → {out}")
-                } else {
-                    format!("{} → {cable} → {out}", apps[self.app_index])
-                };
+                let details = format!("{cable} → {out}");
                 self.ask(
                     "Звук приложения",
                     format!(
@@ -495,11 +467,19 @@ impl Studio {
         if button(
             ui,
             rect(x, 487., 322., 35.),
-            o.t("Микшер Windows"),
+            o.t(if running {
+                "Микшер Windows"
+            } else {
+                "EQ для приложений"
+            }),
             TILE,
             LIGHT,
         ) {
-            platform::open("ms-settings:apps-volume")?;
+            if running {
+                platform::open("ms-settings:apps-volume")?;
+            } else {
+                self.manual_choice = false;
+            }
         }
         Ok(())
     }

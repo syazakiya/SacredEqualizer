@@ -100,7 +100,7 @@ impl Drop for Instance {
         }
     }
 }
-pub fn single_instance() -> Option<[Instance; 2]> {
+pub fn single_instance(after_update: bool) -> Option<[Instance; 2]> {
     fn claim(name: &str) -> Option<Instance> {
         unsafe {
             let h = CreateMutexW(null(), 0, wide(name).as_ptr());
@@ -111,10 +111,17 @@ pub fn single_instance() -> Option<[Instance; 2]> {
             (GetLastError() != ERROR_ALREADY_EXISTS).then_some(instance)
         }
     }
-    if let Some(one) = claim(r"Local\SacredEqualizer.v1")
-        && let Some(two) = claim(r"Local\SacredEqualizer.Player")
-    {
-        return Some([one, two]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Some(one) = claim(r"Local\SacredEqualizer.v1")
+            && let Some(two) = claim(r"Local\SacredEqualizer.Player")
+        {
+            return Some([one, two]);
+        }
+        if !after_update || std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(80));
     }
     unsafe {
         let window = FindWindowW(null(), wide(TITLE).as_ptr());
@@ -351,6 +358,9 @@ pub fn download_cable(path: &Path) -> io::Result<()> {
 }
 
 fn download(file: &Path, url: &str) -> io::Result<()> {
+    fetch(file, url, 13000000, 120)
+}
+pub fn fetch(file: &Path, url: &str, limit: u64, seconds: u32) -> io::Result<()> {
     let status = Command::new(known(&FOLDERID_System)?.join("curl.exe"))
         .creation_flags(CREATE_NO_WINDOW)
         .args([
@@ -360,9 +370,9 @@ fn download(file: &Path, url: &str) -> io::Result<()> {
             "--proto-redir",
             "=https",
             "--max-time",
-            "120",
+            &seconds.to_string(),
             "--max-filesize",
-            "13000000",
+            &limit.to_string(),
             "-fsSL",
             url,
             "-o",
@@ -374,7 +384,7 @@ fn download(file: &Path, url: &str) -> io::Result<()> {
     }
     Ok(())
 }
-fn verify_download(file: &Path, expected: &str) -> io::Result<fs::File> {
+pub fn verify_download(file: &Path, expected: &str) -> io::Result<fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
     let mut input = fs::OpenOptions::new().read(true).share_mode(1).open(file)?;
     let mut hash = Sha256::new();

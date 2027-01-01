@@ -48,6 +48,16 @@ pub struct AudioApp {
     active: bool,
 }
 impl AudioApp {
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+    pub fn offline(path: &str) -> Self {
+        Self {
+            pid: 0,
+            path: path.to_owned(),
+            active: false,
+        }
+    }
     pub fn name(&self) -> &str {
         let name = Path::new(&self.path)
             .file_stem()
@@ -187,6 +197,7 @@ pub fn sessions() -> WinResult<Vec<AudioApp>> {
     Ok(apps)
 }
 
+#[cfg(test)]
 fn device_path(name: &str) -> Option<String> {
     let mut matches = endpoints().ok()?.into_iter().filter_map(|device| unsafe {
         let label = device
@@ -205,6 +216,59 @@ fn device_path(name: &str) -> Option<String> {
     });
     let only = matches.next()?;
     matches.next().is_none().then_some(only)
+}
+
+pub const BUSY: &str =
+    "Нужен отдельный кабель. Он занят, выбран по умолчанию или недоступен для проверки.";
+pub const NO_APPS: &str = "Выберите хотя бы одно запущенное приложение.";
+pub const UNAVAILABLE: &str =
+    "Не удалось переключить приложения. Проверьте выходы в микшере Windows.";
+
+// An endpoint loopback is a mix. Never deliberately send an unrelated session
+// through the EQ, even if the user later sets the cable as a Windows default.
+pub fn check_cable(id: &str, allowed: &[AudioApp]) -> Result<(), String> {
+    let check = || -> WinResult<bool> {
+        let _com = Apartment::init()?;
+        unsafe {
+            let devices: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            for role in [eConsole, eMultimedia, eCommunications] {
+                let default = devices.GetDefaultAudioEndpoint(eRender, role)?;
+                if render_info(&default)?.0.eq_ignore_ascii_case(id) {
+                    return Ok(false);
+                }
+            }
+            let device = devices.GetDevice(&HSTRING::from(id))?;
+            if device.GetState()? != DEVICE_STATE_ACTIVE {
+                return Ok(false);
+            }
+            let manager: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None)?;
+            let list = manager.GetSessionEnumerator()?;
+            for i in 0..list.GetCount()? {
+                let session = list.GetSession(i)?;
+                if session.GetState()? != AudioSessionStateActive {
+                    continue;
+                }
+                let pid = session.cast::<IAudioSessionControl2>()?.GetProcessId()?;
+                if pid == std::process::id() {
+                    continue;
+                } // our loopback client
+                if !allowed_session(allowed, process_path(pid).as_deref()) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    };
+    if matches!(check(), Ok(true)) {
+        Ok(())
+    } else {
+        Err(BUSY.into())
+    }
+}
+
+fn allowed_session(allowed: &[AudioApp], path: Option<&str>) -> bool {
+    path.is_some_and(|p| allowed.iter().any(|a| a.path.eq_ignore_ascii_case(p)))
 }
 
 // IAudioPolicyConfigFactory ABI, including the 19 methods preceding the two
@@ -311,6 +375,12 @@ impl Saved {
         })
     }
     fn apply(&self, policy: &impl Preference) -> WinResult<()> {
+        // Abort on a mixer change made since the group was prepared.
+        for (role, old) in ROLES.into_iter().zip(&self.previous) {
+            if !policy.read(role)?.eq_ignore_ascii_case(old) {
+                return Err(windows::Win32::Foundation::E_FAIL.into());
+            }
+        }
         for (role, old) in ROLES.into_iter().zip(&self.previous) {
             if !old.eq_ignore_ascii_case(&self.target) {
                 policy.write(role, &self.target)?;
@@ -342,34 +412,8 @@ pub struct Route {
     app: AudioApp,
     saved: Saved,
 }
-pub enum ConnectError {
-    MissingApp,
-    Manual,
-    Rollback(Route),
-}
 impl Route {
-    pub fn connect(app: AudioApp, name: &str) -> Result<Self, ConnectError> {
-        let pid = app.resolve().ok_or(ConnectError::MissingApp)?;
-        let policy = Policy::open(pid).map_err(|_| ConnectError::Manual)?;
-        let target = device_path(name).ok_or(ConnectError::Manual)?;
-        let saved = Saved::snapshot(&policy, target).map_err(|_| ConnectError::Manual)?;
-        if saved
-            .previous
-            .iter()
-            .all(|s| s.eq_ignore_ascii_case(&saved.target))
-        {
-            // The cable was selected by the user, so we have no previous output to restore.
-            return Err(ConnectError::Manual);
-        }
-        if saved.apply(&policy).is_err() {
-            if saved.restore(&policy).is_err() {
-                return Err(ConnectError::Rollback(Self { app, saved }));
-            }
-            return Err(ConnectError::Manual);
-        }
-        Ok(Self { app, saved })
-    }
-    pub fn restore(&self) -> Result<(), String> {
+    fn restore(&self) -> Result<(), String> {
         let manual = "Верните обычный выход в микшере Windows.";
         let pid = self
             .app
@@ -380,11 +424,183 @@ impl Route {
     }
 }
 
+pub struct Routes {
+    pub apps: Vec<AudioApp>,
+    pending: Vec<Route>,
+}
+
+// Snapshot the whole group before the first write. If even one write or
+// readback fails, include the partially changed app in the rollback.
+fn connect_group<P: Preference>(
+    apps: &[AudioApp],
+    target: &str,
+    mut open: impl FnMut(&AudioApp) -> Option<P>,
+) -> Result<Routes, Routes> {
+    let mut routes = Routes {
+        apps: apps.to_vec(),
+        pending: Vec::new(),
+    };
+    let mut prepared = Vec::new();
+    if apps.is_empty() {
+        return Err(routes);
+    }
+    for (i, app) in apps.iter().enumerate() {
+        if apps[..i].iter().any(|a| a.same_program(app)) {
+            return Err(routes);
+        }
+        let Some(policy) = open(app) else {
+            return Err(routes);
+        };
+        let Ok(saved) = Saved::snapshot(&policy, target.into()) else {
+            return Err(routes);
+        };
+        if saved
+            .previous
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(target))
+        {
+            return Err(routes);
+        }
+        prepared.push((
+            Route {
+                app: app.clone(),
+                saved,
+            },
+            policy,
+        ));
+    }
+    for (i, (route, policy)) in prepared.iter().enumerate() {
+        if route.saved.apply(policy).is_err() {
+            for (r, p) in prepared.into_iter().take(i + 1).rev() {
+                if r.saved.restore(&p).is_err() {
+                    routes.pending.push(r);
+                }
+            }
+            return Err(routes);
+        }
+    }
+    routes.pending = prepared.into_iter().map(|(r, _)| r).collect();
+    Ok(routes)
+}
+
+impl Routes {
+    pub fn connect(apps: &[AudioApp], id: &str) -> Result<Self, Self> {
+        let target = format!(r"\\?\SWD#MMDEVAPI#{id}{RENDER_SUFFIX}");
+        connect_group(apps, &target, |app| Policy::open(app.resolve()?).ok())
+    }
+    pub fn pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+    pub fn restore(&mut self) -> Result<(), String> {
+        let mut error = None;
+        self.pending.retain(|route| match route.restore() {
+            Ok(()) => false,
+            Err(e) => {
+                error = Some(e);
+                true
+            }
+        });
+        error.map_or(Ok(()), Err)
+    }
+    pub fn pending_names(&self) -> String {
+        self.pending
+            .iter()
+            .map(|r| r.app.name())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::RefCell;
     struct Mixer(RefCell<[String; 2]>);
+    struct Switch<'a> {
+        mixer: &'a Mixer,
+        fail_set: bool,
+        fail_restore: bool,
+    }
+    impl Preference for Switch<'_> {
+        fn read(&self, role: ERole) -> WinResult<String> {
+            self.mixer.read(role)
+        }
+        fn write(&self, role: ERole, id: &str) -> WinResult<()> {
+            if self.fail_set && role == eConsole && id == "cable"
+                || self.fail_restore && id == "usb"
+            {
+                return Err(windows::Win32::Foundation::E_FAIL.into());
+            }
+            self.mixer.write(role, id)
+        }
+    }
+    #[test]
+    fn apps_are_matched_by_path_and_unrelated_audio_is_rejected() {
+        let apps = [
+            AudioApp::offline(r"C:\Music\player.exe"),
+            AudioApp::offline(r"D:\Other\game.exe"),
+        ];
+        assert!(allowed_session(&apps, Some(r"c:\music\PLAYER.exe")));
+        assert!(!allowed_session(&apps, Some(r"D:\Other\player.exe")));
+        assert!(!allowed_session(&apps, None));
+        assert!(!allowed_session(&[], Some(apps[1].path())));
+    }
+    #[test]
+    fn group_rolls_back_every_changed_role_and_retains_failed_restores() {
+        let apps = [
+            AudioApp::offline(r"C:\a.exe"),
+            AudioApp::offline(r"C:\b.exe"),
+        ];
+        for fail_restore in [false, true] {
+            let a = Mixer(RefCell::new(["usb".into(), "usb".into()]));
+            let b = Mixer(RefCell::new([String::new(), "aux".into()]));
+            let result = connect_group(&apps, "cable", |app| {
+                let second = app == &apps[1];
+                Some(Switch {
+                    mixer: if second { &b } else { &a },
+                    fail_set: second,
+                    fail_restore,
+                })
+            });
+            let pending = result.err().unwrap();
+            assert_eq!(pending.pending(), fail_restore);
+            assert_eq!(*b.0.borrow(), ["", "aux"]);
+            if fail_restore {
+                assert_eq!(pending.pending_names(), "a");
+            } else {
+                assert_eq!(*a.0.borrow(), ["usb", "usb"]);
+            }
+        }
+    }
+    #[test]
+    fn group_routes_only_selected_programs_and_keeps_manual_changes() {
+        let apps = [
+            AudioApp::offline(r"C:\a.exe"),
+            AudioApp::offline(r"C:\b.exe"),
+        ];
+        let mixers = ["usb", "speakers", "other"]
+            .map(|name| Mixer(RefCell::new([name.into(), String::new()])));
+        let open = |app: &AudioApp| {
+            Some(Switch {
+                mixer: &mixers[usize::from(app == &apps[1])],
+                fail_set: false,
+                fail_restore: false,
+            })
+        };
+        let group = connect_group(&apps, "cable", open).ok().unwrap();
+        assert_eq!(*mixers[0].0.borrow(), ["cable", "cable"]);
+        assert_eq!(*mixers[1].0.borrow(), ["cable", "cable"]);
+        assert_eq!(*mixers[2].0.borrow(), ["other", ""]);
+        mixers[0].write(eConsole, "manual").unwrap();
+        for (route, mixer) in group.pending.iter().zip(&mixers) {
+            route.saved.restore(mixer).unwrap();
+        }
+        assert_eq!(*mixers[0].0.borrow(), ["manual", ""]);
+        assert_eq!(*mixers[1].0.borrow(), ["speakers", ""]);
+        mixers[1].write(eConsole, "cable").unwrap();
+        assert!(connect_group(&apps, "cable", open).is_err());
+        assert_eq!(*mixers[0].0.borrow(), ["manual", ""]);
+    }
     impl Preference for Mixer {
         fn read(&self, role: ERole) -> WinResult<String> {
             Ok(self.0.borrow()[role.0 as usize].clone())

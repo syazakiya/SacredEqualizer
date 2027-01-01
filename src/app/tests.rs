@@ -747,6 +747,61 @@ fn uninstall_apo_drops_queued_writes_and_never_transfers_system_gain() {
 }
 
 #[test]
+fn beta_checkboxes_are_independent_and_never_route_on_selection() {
+    let mut h = Harness::new();
+    h.app.apps = [
+        r"C:\Music\app.exe",
+        r"C:\Chat\app.exe",
+        r"D:\Work\other.exe",
+    ]
+    .into_iter()
+    .map(AudioApp::offline)
+    .collect();
+    h.click(958., 24.);
+    h.click(897., 510.);
+    assert_eq!(h.app.drawer, Some(Page::Cable));
+    assert!(h.app.checked_apps().is_err());
+    h.click(822., 120.);
+    h.click(823., 163.);
+    assert_eq!(h.app.checked_apps().unwrap(), h.app.apps[..2]);
+    h.app.apps.reverse();
+    h.click(823., 160.);
+    assert_eq!(h.app.checked_apps().unwrap(), [h.app.apps[2].clone()]);
+    h.app.apps.clear();
+    assert!(h.app.checked_apps().is_err());
+    assert_eq!(h.app.settings.programs, [r"C:\Music\app.exe"]);
+    h.click(829., 120.);
+    assert!(h.app.settings.programs.is_empty());
+    assert!(h.app.cable.is_none() && h.app.routes.is_none() && h.app.job.is_none());
+}
+
+#[test]
+fn unreadable_profile_repair_requires_confirmation_even_with_warnings_off() {
+    let mut h = Harness::new();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.txt"), b"# temp").unwrap();
+    let original = h.app.settings.mix;
+    h.app.apo = Some(Apo::connect(dir.path(), original).unwrap());
+    apo::access::restricted_fixture(&dir.path().join("SacredEqualizer.txt"), false);
+    h.app.reader_missing = h.app.apo.as_ref().unwrap().missing_reader();
+    h.app.settings.opts.warnings = false;
+    h.app.edit(Mix {
+        bass: 22,
+        ..original
+    });
+    assert!(matches!(
+        h.app.dialog.take().unwrap().task,
+        Some(Task::RepairReader)
+    ));
+    assert_eq!(h.app.apo.as_ref().unwrap().current(), original);
+    assert!(h.app.apply_at.is_none());
+    h.app.perform(Task::RepairReader).unwrap();
+    assert!(!h.app.reader_missing && !h.app.settings.mix.enabled);
+    assert!(!h.app.settings.opts.warnings);
+    assert!(h.app.apo.as_ref().unwrap().verify_bypass().is_ok());
+}
+
+#[test]
 fn manual_cable_exit_requires_confirmation() {
     let mut h = Harness::new();
     h.app.request_stop(true);
