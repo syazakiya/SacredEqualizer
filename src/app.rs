@@ -1,0 +1,965 @@
+use crate::{
+    apo::{self, Apo},
+    art::*,
+    cable::{Cable, Devices},
+    controls::{Action, Controls},
+    media::Media,
+    meter::Meter,
+    mix::Mix,
+    platform,
+    player::Player,
+    routing::{self, AudioApp, Route},
+    settings::Settings,
+    tray::Tray,
+};
+use egui::{Context, ViewportCommand as Window, *};
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+mod devices;
+mod drawers;
+#[cfg(test)]
+mod tests;
+mod transport;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Page {
+    Settings,
+    Presets,
+    Languages,
+    About,
+    Windows,
+    Cable,
+}
+enum Job {
+    Apo,
+    UninstallApo,
+    CableDownload,
+    Master,
+}
+enum Task {
+    Edit(Mix),
+    ResetMaster(Mix),
+    Install,
+    UninstallApo,
+    DownloadCable,
+    Connect,
+    Disconnect,
+    Master,
+    Open(Vec<PathBuf>),
+    Skip(i32),
+    Toggle,
+    StartCable,
+    StopCable { exit: bool },
+    RetryCable { exit: bool },
+    OpenMixer,
+    RetryExit,
+    ForceExit,
+}
+struct Dialog {
+    title: String,
+    body: String,
+    ok: String,
+    task: Option<Task>,
+    allow: bool,
+}
+struct Cover {
+    encoded: Arc<Vec<u8>>,
+    texture: Option<TextureHandle>,
+}
+
+/// Screenshot mode uses the WPF preview test signal. No profiles, devices,
+/// media sessions, tray, settings writes or network activity.
+pub struct Preview {
+    path: PathBuf,
+    page: Option<Page>,
+    installed: bool,
+    uninstall_prompt: bool,
+    started: Instant,
+    requested: bool,
+}
+impl Preview {
+    pub fn parse(args: &[std::ffi::OsString]) -> Option<Self> {
+        if args.len() < 2 || args[0] != "--preview" {
+            return None;
+        }
+        let mode = args.get(2).and_then(|s| s.to_str());
+        let page = match mode {
+            Some("settings") => Some(Page::Settings),
+            Some("presets") => Some(Page::Presets),
+            Some("windows" | "windows-installed" | "uninstall") => Some(Page::Windows),
+            Some("about") => Some(Page::About),
+            Some("cable") => Some(Page::Cable),
+            _ => None,
+        };
+        Some(Self {
+            path: args[1].clone().into(),
+            page,
+            installed: matches!(mode, Some("windows-installed" | "uninstall")),
+            uninstall_prompt: mode == Some("uninstall"),
+            started: Instant::now(),
+            requested: false,
+        })
+    }
+    fn tick(&mut self, ctx: &Context) {
+        if !self.requested && self.started.elapsed() > Duration::from_millis(550) {
+            ctx.send_viewport_cmd(Window::Screenshot(Default::default()));
+            self.requested = true;
+        }
+        let image = ctx.input(|i| {
+            i.events.iter().find_map(|ev| {
+                if let Event::Screenshot { image, .. } = ev {
+                    Some(image.clone())
+                } else {
+                    None
+                }
+            })
+        });
+        if let Some(frame) = image {
+            let data: Vec<_> = frame.pixels.iter().flat_map(|p| p.to_array()).collect();
+            let _ = image::save_buffer(
+                &self.path,
+                &data,
+                frame.width() as u32,
+                frame.height() as u32,
+                image::ColorType::Rgba8,
+            );
+            ctx.send_viewport_cmd(Window::Close);
+        } else if self.started.elapsed() > Duration::from_secs(6) {
+            ctx.send_viewport_cmd(Window::Close);
+        }
+    }
+    fn signal() -> [f32; 40] {
+        std::array::from_fn(|i| {
+            let x = i as f32;
+            0.53 + 0.19 * (x * 0.86).sin() + 0.12 * (x * 1.91).cos() + 0.10 * (x * 0.34).sin()
+        })
+    }
+}
+pub struct Studio {
+    settings: Settings,
+    controls: Controls,
+    preview: Option<Preview>,
+    player: Player,
+    media: Option<Media>,
+    meter: Option<Meter>,
+    cover: Option<Cover>,
+    apo: Option<Apo>,
+    installed: bool,
+    uncertain_apo: bool,
+    cable: Option<Cable>,
+    route: Option<Route>,
+    apps: Vec<AudioApp>,
+    app_index: usize,
+    manual_choice: bool,
+    sessions_failed: bool,
+    refresh_at: Option<Instant>,
+    devices: Devices,
+    input: usize,
+    output: usize,
+    drawer: Option<Page>,
+    last_page: Page,
+    dialog: Option<Dialog>,
+    tray: Option<Tray>,
+    minimized: bool,
+    quitting: bool,
+    force_exit: bool,
+    allow: bool,
+    feedback: Option<(Instant, bool)>,
+    save_at: Option<Instant>,
+    unsaved: bool,
+    protect_settings: bool,
+    apply_at: Option<Instant>,
+    job: Option<(Job, JoinHandle<Result<(), String>>)>,
+}
+impl Studio {
+    pub fn new(ctx: &Context, icon_data: IconData, preview: Option<Preview>) -> Self {
+        let live = preview.is_none();
+        let loaded = if live {
+            Settings::load()
+        } else {
+            Ok(Settings::default())
+        };
+        let mut settings = loaded.as_ref().copied().unwrap_or_default();
+        settings.opts.reduce_motion = !live || !platform::animations();
+        let drawer = preview.as_ref().and_then(|p| p.page);
+        if drawer.is_some() {
+            settings.opts.language = 0;
+        }
+        setup(ctx, settings.opts.reduce_motion);
+        let mut s = Self {
+            settings,
+            installed: preview.as_ref().is_some_and(|p| p.installed),
+            preview,
+            controls: Controls::default(),
+            player: Player::new(),
+            media: live.then(Media::new),
+            meter: live.then(|| {
+                let ctx = ctx.clone();
+                Meter::new(move || ctx.request_repaint())
+            }),
+            apo: None,
+            uncertain_apo: false,
+            cable: None,
+            route: None,
+            apps: Vec::new(),
+            app_index: 0,
+            manual_choice: false,
+            sessions_failed: false,
+            refresh_at: None,
+            devices: Devices::default(),
+            input: 0,
+            output: 0,
+            cover: None,
+            drawer,
+            last_page: drawer.unwrap_or(Page::Settings),
+            dialog: None,
+            tray: if live {
+                Tray::new(ctx, settings.opts, icon_data).ok()
+            } else {
+                None
+            },
+            minimized: false,
+            quitting: false,
+            force_exit: false,
+            allow: false,
+            feedback: None,
+            save_at: None,
+            unsaved: false,
+            protect_settings: loaded.is_err(),
+            apply_at: None,
+            job: None,
+        };
+        if let Err(e) = loaded {
+            s.error(e);
+        }
+        if live && let Err(e) = s.detect() {
+            s.error(e);
+        }
+        if s.preview.as_ref().is_some_and(|p| p.uninstall_prompt) {
+            s.ask_uninstall();
+        }
+        s.sync_audio();
+        s
+    }
+    fn detect(&mut self) -> Result<(), String> {
+        let dir = apo::config_dir();
+        let installed = dir.is_some() || platform::apo_registered();
+        self.refresh_profile(dir, installed)
+    }
+    fn refresh_profile(&mut self, dir: Option<PathBuf>, installed: bool) -> Result<(), String> {
+        self.installed = installed;
+        if self.cable.is_some() {
+            return Ok(());
+        }
+        // An uninstaller can remove config.txt while a dial edit is queued.
+        // Discard the queued write before touching the old profile.
+        let Some(dir) = dir else {
+            self.uncertain_apo = installed;
+            if self.apo.is_some() {
+                self.leave_system_eq();
+            } else {
+                self.sync_audio();
+            }
+            return Ok(());
+        };
+        self.flush()?;
+        // Do not replace the requested dial position with an intermediate APO step.
+        if self.apply_at.is_some() {
+            return Ok(());
+        }
+        let profile = match Apo::detect(&dir) {
+            Ok(profile) => {
+                self.uncertain_apo = false;
+                profile
+            }
+            Err(e) => {
+                self.uncertain_apo = true;
+                self.sync_audio();
+                return Err(e);
+            }
+        };
+        if let Some(p) = &profile {
+            if self
+                .apo
+                .as_ref()
+                .is_some_and(|existing| existing.current() == p.current())
+                && self.settings.mix == p.current()
+            {
+                self.apo = profile;
+                return Ok(());
+            }
+            let mut m = p.current();
+            let reset = p.needs_reset();
+            m.master = 0;
+            if m.drive_version != 4 || !platform::module_ready() {
+                m.drive_version = 0;
+            }
+            self.settings.mix = m;
+            if reset {
+                self.ask("Сброс системного усилителя",self.settings.opts.t("Поставьте музыку на паузу и убавьте громкость. Убрать усилитель из старого профиля и сохранить EQ? При отмене обработка отключится и плеер закроется.").into(),"Сбросить до 0 дБ",Task::ResetMaster(m));
+            }
+        } else if self.apo.is_some() {
+            self.leave_system_eq();
+            return Ok(());
+        }
+        self.apo = profile;
+        self.sync_audio();
+        Ok(())
+    }
+    fn leave_system_eq(&mut self) {
+        self.apply_at = None;
+        self.apo = None;
+        self.settings.mix = Mix {
+            enabled: false,
+            master: 0,
+            drive_version: 0,
+            ..self.settings.mix
+        };
+        self.sync_audio();
+        self.dirty();
+    }
+    fn sync_audio(&mut self) {
+        let m = self.settings.mix;
+        if let Some(c) = &self.cable {
+            c.apply(m);
+        }
+        // Player checks its actual output before bypassing local DSP for a cable.
+        self.player.set_mix(
+            if self.apo.is_some() || self.uncertain_apo {
+                Mix {
+                    enabled: false,
+                    ..Mix::default()
+                }
+            } else {
+                m
+            },
+            self.cable.as_ref().map(|c| &c.source),
+        );
+    }
+    fn flush(&mut self) -> Result<(), String> {
+        if self.apply_at.take().is_none() {
+            return Ok(());
+        }
+        let Some(profile) = &mut self.apo else {
+            return Ok(());
+        };
+        let m = profile.current().system_step(self.settings.mix);
+        let result = if m.uses_system_effect() && !platform::module_ready() {
+            Err(self.settings.opts.t("Модуль Sacred Master недоступен. Подключите его заново или отключите усилитель.").into())
+        } else {
+            profile.apply(m)
+        };
+        if result.is_err() {
+            self.settings.mix = profile.current();
+            self.sync_audio();
+        } else if m != self.settings.mix {
+            self.apply_at = Some(Instant::now() + Duration::from_millis(100));
+        }
+        result
+    }
+    fn commit(&mut self, m: Mix) -> Result<(), String> {
+        let old = self.settings.mix;
+        self.settings.mix = m;
+        self.sync_audio();
+        self.feedback = None;
+        if self.apo.is_some() {
+            self.apply_at = Some(Instant::now() + Duration::from_millis(165));
+            if !m.enabled || m.master < old.master || !old.enabled {
+                self.flush()?;
+            }
+        }
+        self.dirty();
+        Ok(())
+    }
+    fn dirty(&mut self) {
+        self.unsaved = true;
+        self.save_at = Some(Instant::now() + Duration::from_millis(550));
+    }
+    fn save(&mut self) -> Result<(), String> {
+        self.save_at = None;
+        if self.unsaved && self.preview.is_none() {
+            if self.protect_settings {
+                Settings::backup_unreadable().map_err(|e| e.to_string())?;
+                self.protect_settings = false;
+            }
+            self.settings
+                .save(self.apo.is_some() || self.cable.is_some())
+                .map_err(|e| e.to_string())?;
+            self.unsaved = false;
+        }
+        Ok(())
+    }
+    fn edit(&mut self, mut m: Mix) {
+        let current = self.settings.mix;
+        if !m.enabled || !current.enabled {
+            m.master = 0;
+        }
+        if self.apo.is_some() && m.master > 0 && m.drive_version != 4 {
+            self.toggle_master();
+            return;
+        }
+        if m == current {
+            return;
+        }
+        // During a gradual APO release the dial is already at its target. Check
+        // other edits against the live profile too, especially bypass and reset.
+        let live_risk = !current.lowers_bass_only(m)
+            && self.apo.as_ref().is_some_and(|profile| {
+                let live = profile.current();
+                live.lowers_bass_only(current) && live.needs_warning(m, true)
+            });
+        if (current.needs_warning(m, self.apo.is_some()) || live_risk) && self.warn(Task::Edit(m)) {
+            return;
+        }
+        if let Err(e) = self.commit(m) {
+            self.error(e);
+        }
+    }
+    fn warn(&mut self, task: Task) -> bool {
+        if self.allow || !self.settings.opts.warnings {
+            return false;
+        }
+        let text=self.settings.opts.t("Сначала убавьте громкость колонок или наушников. Усиление может резко поднять уровень звука.\n\nБольше не спрашивать до закрытия приложения?");
+        self.ask(
+            "Громкость может вырасти",
+            text.into(),
+            "Разрешить до выхода",
+            task,
+        );
+        self.dialog.as_mut().unwrap().allow = true;
+        true
+    }
+    fn ask(&mut self, title: &str, body: String, ok: &str, task: Task) {
+        let opts = self.settings.opts;
+        self.dialog = Some(Dialog {
+            title: opts.t(title).into(),
+            body,
+            ok: opts.t(ok).into(),
+            task: Some(task),
+            allow: false,
+        });
+    }
+    fn error(&mut self, e: String) {
+        let o = self.settings.opts;
+        self.dialog = Some(Dialog {
+            title: o.t("Не удалось выполнить действие").into(),
+            body: o.t(&e).into(),
+            ok: o.t("Понятно").into(),
+            task: None,
+            allow: false,
+        });
+    }
+    fn ask_uninstall(&mut self) {
+        let o = self.settings.opts;
+        self.ask(
+            "Удалить Equalizer APO?",
+            format!("{}\n\n{}", o.t("Убавьте громкость и поставьте музыку на паузу."),
+                o.t("Удаление отключит все фильтры APO для всех приложений. Откроется мастер удаления или список приложений Windows. Может потребоваться перезагрузка.")),
+            "Продолжить удаление",
+            Task::UninstallApo,
+        );
+    }
+    fn toggle_master(&mut self) {
+        if self.apo.is_none() {
+            return;
+        }
+        let mut m = self.settings.mix;
+        if !m.enabled {
+            m.enabled = true;
+            self.edit(m);
+        } else if m.drive_version == 4 {
+            m.master = 0;
+            m.drive_version = 0;
+            self.edit(m);
+        } else {
+            self.ask("Подключить усилитель",self.settings.opts.t("Поставьте музыку на паузу и убавьте громкость. Windows запросит установку Sacred Master 4 для Equalizer APO. Усиление начнётся с 0 дБ.").into(),"Подключить",Task::Master);
+        }
+    }
+    fn perform(&mut self, task: Task) -> Result<(), String> {
+        if self.preview.is_some() {
+            return Ok(());
+        }
+        match task {
+            Task::Edit(m) => self.commit(m)?,
+            Task::ResetMaster(m) => {
+                self.commit(m)?;
+                self.flush()?;
+            }
+            Task::Connect if self.apo.is_none() && self.cable.is_none() => {
+                let dir = apo::config_dir()
+                    .ok_or_else(|| self.settings.opts.t("Equalizer APO не найден").to_string())?;
+                let m = Mix {
+                    enabled: true,
+                    auto: true,
+                    master: 0,
+                    drive_version: 0,
+                    ..self.settings.mix
+                };
+                let profile = Apo::connect(&dir, m)?;
+                self.settings.mix = profile.current();
+                self.apo = Some(profile);
+                self.sync_audio();
+                self.dirty();
+            }
+            Task::Disconnect => {
+                if let Some(profile) = &mut self.apo {
+                    profile.disconnect()?;
+                }
+                self.leave_system_eq();
+            }
+            Task::UninstallApo if self.installed && self.job.is_none() && self.cable.is_none() => {
+                // Leave the profile linked if the user cancels UAC or the wizard.
+                self.job = Some((Job::UninstallApo, thread::spawn(platform::uninstall_apo)));
+            }
+            Task::Install => {
+                self.job = Some((
+                    Job::Apo,
+                    thread::spawn(|| platform::install_apo().map_err(|e| e.to_string())),
+                ));
+            }
+            Task::DownloadCable if self.cable.is_none() => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_file_name(platform::CABLE_ZIP)
+                    .add_filter("VB-CABLE", &["zip"])
+                    .save_file()
+                {
+                    self.job = Some((
+                        Job::CableDownload,
+                        thread::spawn(move || {
+                            platform::download_cable(&path).map_err(|e| e.to_string())
+                        }),
+                    ));
+                }
+            }
+            Task::Master if self.apo.is_some() => {
+                self.flush()?;
+                let o = self.settings.opts;
+                self.job = Some((
+                    Job::Master,
+                    thread::spawn(move || platform::enable_module(o)),
+                ));
+            }
+            Task::Open(paths) => self.player.open(paths)?,
+            Task::Skip(d) => self.player.skip(d)?,
+            Task::Toggle => self.player.toggle()?,
+            Task::StartCable if self.apo.is_none() && self.cable.is_none() => {
+                self.detect()?;
+                if self.dialog.is_some() {
+                    // Leave a newly discovered system boost reset prompt intact.
+                    return Ok(());
+                }
+                if self.apo.is_some() || self.uncertain_apo {
+                    return Err("Сначала отключите профиль APO.".into());
+                }
+                let (Some(a), Some(b)) = (
+                    self.devices.inputs.get(self.input),
+                    self.devices.outputs.get(self.output),
+                ) else {
+                    return Err("Проверьте выбранные устройства.".into());
+                };
+                let m = Mix {
+                    master: 0,
+                    enabled: true,
+                    auto: true,
+                    drive_version: 0,
+                    ..self.settings.mix
+                };
+                let cable = Cable::start(a, b, m)?;
+                // Start listening before redirecting anything. When Windows declines
+                // the request, keep the cable live for the manual mixer fallback.
+                let route = if self.app_index > 0 {
+                    let app = self
+                        .apps
+                        .get(self.app_index - 1)
+                        .ok_or("Перезапустите музыку и обновите список.")?;
+                    Route::connect(app.clone(), &a.name).map(Some)
+                } else {
+                    Ok(None)
+                };
+                self.cable = Some(cable);
+                self.settings.mix = m;
+                self.sync_audio();
+                self.dirty();
+                match route {
+                    Ok(saved) => self.route = saved,
+                    Err(routing::ConnectError::MissingApp) => {
+                        self.finish_stop(false);
+                        self.scan_devices()?;
+                        return Err("Перезапустите музыку и обновите список.".into());
+                    }
+                    Err(routing::ConnectError::Manual) => {
+                        self.app_index = 0;
+                        self.ask(
+                            "Звук приложения",
+                            self.settings
+                                .opts
+                                .t("Выберите кабель для приложения в микшере Windows.")
+                                .into(),
+                            "Микшер Windows",
+                            Task::OpenMixer,
+                        );
+                    }
+                    Err(routing::ConnectError::Rollback(saved)) => {
+                        self.route = Some(saved);
+                        self.request_stop(false);
+                    }
+                }
+            }
+            Task::StopCable { exit } => self.finish_stop(exit),
+            Task::RetryCable { exit } => self.request_stop(exit),
+            Task::OpenMixer => platform::open("ms-settings:apps-volume")?,
+            Task::RetryExit => self.quitting = true,
+            Task::ForceExit => {
+                self.force_exit = true;
+                self.quitting = true;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    fn pending_apply(&self) -> Option<Instant> {
+        if matches!(self.job, Some((Job::UninstallApo, _)))
+            || matches!(
+                self.dialog.as_ref().and_then(|d| d.task.as_ref()),
+                Some(Task::RetryExit)
+            )
+        {
+            None
+        } else {
+            self.apply_at
+        }
+    }
+    fn tick(&mut self) -> Result<(), String> {
+        let now = Instant::now();
+        if self.refresh_at.is_some_and(|at| now >= at) {
+            self.refresh_at = None;
+            if self.job.is_none()
+                && self.dialog.is_none()
+                && self.preview.is_none()
+                && self.cable.is_none()
+            {
+                match self.drawer {
+                    Some(Page::Cable) if self.apo.is_none() && !self.uncertain_apo => {
+                        self.scan_devices()?
+                    }
+                    // NSIS can hand off to a second process. Recheck on return
+                    // from that wizard or from Windows Apps settings as well.
+                    Some(Page::Windows) => self.detect()?,
+                    _ => {}
+                }
+            }
+        }
+        if self.job.as_ref().is_some_and(|(_, j)| j.is_finished()) {
+            let (kind, job) = self.job.take().unwrap();
+            let result = job.join().map_err(|_| "Setup")?;
+            match kind {
+                Job::UninstallApo => {
+                    self.detect()?;
+                    result?;
+                }
+                Job::Apo => {
+                    result?;
+                    self.detect()?;
+                }
+                Job::CableDownload => {
+                    result?;
+                    let o = self.settings.opts;
+                    self.dialog=Some(Dialog {title:"VB-CABLE · SHA-256 OK".into(),body:o.t("Распакуйте ZIP. Запустите VBCABLE_Setup_x64.exe от администратора, нажмите Install Driver и перезагрузите ПК.").into(),ok:o.t("Понятно").into(),task:None,allow:false});
+                }
+                Job::Master => {
+                    result?;
+                    self.commit(Mix {
+                        drive_version: 4,
+                        master: 0,
+                        ..self.settings.mix
+                    })?;
+                }
+            }
+        }
+        if self.pending_apply().is_some_and(|t| now >= t) {
+            self.flush()?;
+        }
+        if self.save_at.is_some_and(|t| now >= t) {
+            self.save()?;
+        }
+        if self.feedback.is_some_and(|(t, _)| now >= t) {
+            self.feedback = None;
+        }
+        if self.cable.as_ref().is_some_and(Cable::take_failure) {
+            self.request_stop(false);
+            if self.dialog.is_none() {
+                return Err("Проверьте выбранные устройства.".into());
+            }
+        }
+        self.player.tick()
+    }
+    fn request_stop(&mut self, exit: bool) {
+        let o = self.settings.opts;
+        if let Some(route) = &self.route {
+            if let Err(e) = route.restore() {
+                self.ask(
+                    "Звук приложения",
+                    o.t(&e).into(),
+                    "Повторить",
+                    Task::RetryCable { exit },
+                );
+            } else {
+                self.finish_stop(exit);
+            }
+        } else {
+            self.ask("Звук приложения",o.t("В микшере Windows верните приложению выход «По умолчанию», иначе после остановки пропадёт звук.").into(),if exit{"Выйти"}else{"Остановить"},Task::StopCable{exit});
+        }
+    }
+    fn finish_stop(&mut self, exit: bool) {
+        self.route = None;
+        self.cable = None;
+        self.settings.mix.master = 0;
+        self.sync_audio();
+        self.dirty();
+        self.quitting = exit;
+    }
+    fn close(&mut self, ctx: &Context) {
+        if self.job.is_some() {
+            ctx.send_viewport_cmd(Window::CancelClose);
+            return;
+        }
+        if !self.force_exit {
+            self.quitting = false;
+            if self.cable.is_some() {
+                self.request_stop(true);
+                if self.cable.is_some() {
+                    ctx.send_viewport_cmd(Window::CancelClose);
+                    return;
+                }
+                self.quitting = false;
+            }
+            if let Err(e) = self.save() {
+                self.exit_error(ctx, "Не удалось сохранить настройки.", e);
+                return;
+            }
+            if let Err(e) = self.bypass_on_exit() {
+                self.exit_error(
+                    ctx,
+                    "Не удалось отключить EQ. При выходе эффект может остаться включённым.",
+                    e,
+                );
+                return;
+            }
+        } else {
+            let _ = self.save();
+            let _ = self.bypass_on_exit();
+        }
+        self.quitting = true;
+        ctx.send_viewport_cmd(Window::Close);
+    }
+    fn exit_error(&mut self, ctx: &Context, key: &str, error: String) {
+        ctx.send_viewport_cmd(Window::CancelClose);
+        self.ask(
+            "Не удалось выполнить действие",
+            format!("{}\n{error}", self.settings.opts.t(key)),
+            "Повторить",
+            Task::RetryExit,
+        );
+    }
+    fn bypass_on_exit(&mut self) -> Result<(), String> {
+        let Some(p) = &mut self.apo else {
+            return Ok(());
+        };
+        // Keep the most recent wheel gesture, but never publish a pending boost on exit.
+        if self.apply_at.is_some() {
+            p.apply(Mix {
+                enabled: false,
+                master: 0,
+                ..self.settings.mix
+            })?;
+            self.apply_at = None;
+            Ok(())
+        } else {
+            p.bypass()
+        }
+    }
+    fn header(&mut self, ui: &mut Ui) {
+        let o = self.settings.opts;
+        if ui
+            .interact(rect(0., 0., 811., 47.), Id::new("title"), Sense::drag())
+            .drag_started()
+        {
+            ui.ctx().send_viewport_cmd(Window::StartDrag);
+        }
+        mark(ui.painter(), 21., 13., 22., None);
+        label(ui, 52., 22., "Sacred Equalizer", 15., LIGHT, true);
+        label(ui, 177., 22., env!("CARGO_PKG_VERSION"), 11., MUTED, false);
+        if button(ui, rect(818., 9., 110., 30.), o.t("Пресеты"), TILE, LIGHT) {
+            self.drawer = Some(Page::Presets);
+        }
+        if icon(ui, 938., 4., "\u{E713}", 16., o.t("Настройки"), CLEAR) {
+            self.drawer = Some(Page::Settings);
+        }
+        if icon(ui, 991., 4., "\u{E921}", 12., o.t("Свернуть в трей"), CLEAR) {
+            if let Err(e) = self.flush().and_then(|_| self.save()) {
+                self.error(e);
+                return;
+            }
+            ui.ctx().send_viewport_cmd(Window::Minimized(true));
+        }
+        if icon(ui, 1032., 4., "\u{E8BB}", 12., o.t("Закрыть"), CLEAR) {
+            self.close(ui.ctx());
+        }
+    }
+    fn surface(&mut self, ui: &mut Ui) {
+        let m = self.settings.mix;
+        let o = self.settings.opts;
+        self.header(ui);
+        let levels = if self.preview.is_some() {
+            Preview::signal()
+        } else if o.visual == 2 {
+            [0.; 40]
+        } else if self.player.loaded() && !self.player.feeds_cable() {
+            self.player.levels()
+        } else if let Some(c) = &mut self.cable {
+            c.levels()
+        } else {
+            self.meter.as_ref().map_or([0.; 40], Meter::levels)
+        };
+        let subtitle = if self.apo.is_none() {
+            ""
+        } else if !m.enabled {
+            "Обработка отключена"
+        } else if m.drive_version != 4 {
+            "Усилить весь звук  ›"
+        } else if m.master == 0 {
+            "Без усиления · 0 дБ"
+        } else {
+            "Усилитель Windows: вкл."
+        };
+        match self.controls.show(ui, m, &o, levels, o.t(subtitle)) {
+            Some(Action::Edit(m)) => self.edit(m),
+            Some(Action::Master) => self.toggle_master(),
+            None => {}
+        }
+        if let Err(e) = self.transport(ui) {
+            self.error(e);
+        }
+    }
+
+    fn schedule(&self, ctx: &Context) {
+        // The analyzer schedules its own next tick while bars are moving.
+        // Keep only the transport and background work on a periodic timer.
+        let poll = if self.player.loaded() || self.cable.is_some() || self.job.is_some() {
+            Some(if self.minimized { 100 } else { 32 })
+        } else if !self.minimized {
+            Some(120)
+        } else {
+            None
+        };
+        let now = Instant::now();
+        let next = [
+            poll.map(|ms| now + Duration::from_millis(ms)),
+            self.pending_apply(),
+            self.save_at,
+            self.refresh_at,
+            self.feedback.map(|(t, _)| t),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        if let Some(next) = next {
+            repaint_after(ctx, next.saturating_duration_since(now));
+        }
+    }
+}
+impl eframe::App for Studio {
+    fn raw_input_hook(&mut self, _: &Context, input: &mut RawInput) {
+        // egui uses the GPU texture limit as the width of its font atlas.
+        // This fixed-size UI only uploads glyphs and 128 px album covers.
+        if let Some(side) = &mut input.max_texture_side {
+            *side = (*side).min(2048);
+        }
+    }
+
+    fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        if self.minimized != minimized {
+            self.minimized = minimized;
+            if self.tray.is_some() {
+                crate::tray::taskbar_button(frame, !minimized);
+            }
+            if minimized {
+                self.cover = None;
+                self.controls = Controls::default();
+            }
+        }
+        if self.quitting || ctx.input(|i| i.viewport().close_requested()) {
+            self.close(ctx);
+            if self.minimized && !self.quitting {
+                crate::tray::show(ctx);
+            }
+            return;
+        }
+        if let Some(p) = &mut self.preview {
+            p.tick(ctx);
+        }
+        if ctx.input(|i| {
+            i.events
+                .iter()
+                .any(|e| matches!(e, Event::WindowFocused(true)))
+        }) {
+            self.refresh_at = Some(Instant::now() + Duration::from_millis(350));
+        }
+        let had_dialog = self.dialog.is_some();
+        if let Err(e) = self.tick() {
+            self.error(e);
+        }
+        let active = !self.minimized && !self.player.loaded();
+        if let Some(r) = &self.media {
+            r.active(active);
+        }
+        if let Some(m) = &self.meter {
+            m.active(active && self.settings.opts.visual != 2 && self.cable.is_none());
+        }
+        if self.minimized {
+            if !had_dialog && self.dialog.is_some() {
+                crate::tray::show(ctx);
+            }
+            self.schedule(ctx);
+            return;
+        }
+        let size = ctx.content_rect().size() * ctx.zoom_factor();
+        let zoom = (size.x / SIZE.x).min(size.y / SIZE.y).min(1.);
+        if zoom > 0.2 && (zoom - ctx.zoom_factor()).abs() > 0.002 {
+            ctx.set_zoom_factor(zoom);
+        }
+        let busy = self.job.is_some();
+        let modal = self.dialog.is_some();
+        let open = self.drawer.is_some();
+        if !busy
+            && !modal
+            && !open
+            && self.preview.is_none()
+            && let Err(e) = self.shortcuts(ctx)
+        {
+            self.error(e);
+        }
+        CentralPanel::default()
+            .frame(Frame::NONE.fill(BASE))
+            .show(ctx, |ui| {
+                let mut surface = ui.new_child(
+                    UiBuilder::new()
+                        .id_salt("surface")
+                        .max_rect(Rect::from_min_size(Pos2::ZERO, SIZE)),
+                );
+                if busy || modal || open || self.preview.is_some() {
+                    surface.disable();
+                }
+                self.surface(&mut surface);
+                self.drawers(ui);
+                self.prompt(ui);
+            });
+        self.schedule(ctx);
+    }
+}

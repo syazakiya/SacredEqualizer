@@ -10,6 +10,8 @@
 
 **Settings → Language**: English (default), Русский, Español, Deutsch, Français, Português (BR). System-wide EQ requires an existing Sacred Equalizer profile in Equalizer APO.
 
+**[Порт на Rust для Windows x64](RUST.md)** собирается отдельно из исходников. Установщик и ссылки на релизы выше относятся к версии на C#/WPF.
+
 ### Установка и удаление
 
 Если плеер уже запущен, закройте его через меню в трее. Запустите `SacredEqualizerSetup.exe`, выберите папку, ярлык на рабочем столе и при желании автозапуск. Нажмите **Установить**.

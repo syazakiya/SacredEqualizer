@@ -1,0 +1,485 @@
+use super::*;
+use eframe::App;
+
+// Use the real application and egui hit testing without a window, transport,
+// audio stream, tray or settings I/O. Only the explicit temp profile may change.
+struct Harness {
+    app: Studio,
+    ctx: Context,
+    now: f64,
+}
+impl Harness {
+    fn new() -> Self {
+        let ctx = Context::default();
+        let mut app = Studio::new(
+            &ctx,
+            IconData::default(),
+            Preview::parse(&["--preview".into(), "unused.png".into()]),
+        );
+        app.preview = None;
+        let mut h = Self { app, ctx, now: 0. };
+        h.frame(vec![]);
+        h
+    }
+    fn frame(&mut self, events: Vec<Event>) {
+        self.now += 0.04;
+        self.app.save_at = None;
+        self.app.unsaved = false;
+        self.render(RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SIZE)),
+            time: Some(self.now),
+            events,
+            focused: true,
+            ..Default::default()
+        });
+    }
+    fn render(&mut self, raw: RawInput) -> FullOutput {
+        self.ctx.run(raw, |ctx| {
+            self.app.update(ctx, &mut eframe::Frame::_new_kittest())
+        })
+    }
+    fn minimized_frame(&mut self, minimized: bool) -> FullOutput {
+        self.now += 0.15;
+        let mut raw = RawInput {
+            time: Some(self.now),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SIZE)),
+            ..Default::default()
+        };
+        raw.viewports.get_mut(&ViewportId::ROOT).unwrap().minimized = Some(minimized);
+        self.render(raw)
+    }
+    fn click(&mut self, x: f32, y: f32) {
+        let pos = pos2(x, y);
+        self.frame(vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            self.frame(vec![Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+        self.frame(vec![]);
+    }
+}
+
+#[test]
+fn repaint_budget_idle_and_minimized() {
+    let mut h = Harness::new();
+    for minimized in [false, true, false] {
+        for _ in 0..4 {
+            h.minimized_frame(minimized);
+        }
+        let out = h.minimized_frame(minimized);
+        let delay = out.viewport_output[&ViewportId::ROOT].repaint_delay;
+        if minimized {
+            assert!(out.shapes.is_empty(), "a minimized EQ must skip drawing");
+            assert_eq!(delay, Duration::MAX, "idle tray must wait for an event");
+        } else {
+            assert!(!out.shapes.is_empty());
+            assert_eq!(delay, Duration::from_millis(120));
+        }
+    }
+}
+
+#[test]
+fn repaint_budget_active_spectrum_waits_for_tick_even_on_fast_displays() {
+    let ctx = Context::default();
+    setup(&ctx, true);
+    let mut controls = Controls::default();
+    let settings = Settings::default();
+    let mut render = |time| {
+        let raw = RawInput {
+            time: Some(time),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SIZE)),
+            ..Default::default()
+        };
+        ctx.run(raw, |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                controls.show(ui, settings.mix, &settings.opts, Preview::signal(), "");
+            });
+        })
+        .viewport_output[&ViewportId::ROOT]
+            .repaint_delay
+    };
+    for i in 0..8 {
+        render(i as f64 * 0.032);
+    }
+    // A pointer event 22 ms after the last tick leaves 10 ms, which is
+    // shorter than egui's predicted frame. It must not cause a repaint loop.
+    let delay = render(7. * 0.032 + 0.022);
+    assert!(
+        (Duration::from_millis(9)..=Duration::from_millis(11)).contains(&delay),
+        "{delay:?}"
+    );
+}
+
+#[test]
+fn minimized_still_services_apo_steps_and_close_confirmation() {
+    let mut h = Harness::new();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.txt"), b"# temporary").unwrap();
+    let high = Mix {
+        bass: 24,
+        ..Mix::default()
+    };
+    h.app.apo = Some(Apo::connect(dir.path(), high).unwrap());
+    h.app.settings.mix = Mix::default();
+    h.app.apply_at = Some(Instant::now());
+    let out = h.minimized_frame(true);
+    let next = h.app.apo.as_ref().unwrap().current();
+    assert!(next.enabled && (1..24).contains(&next.bass));
+    assert!(h.app.apply_at.is_some());
+    assert!(out.viewport_output[&ViewportId::ROOT].repaint_delay <= Duration::from_millis(100));
+    std::fs::write(dir.path().join("config.txt"), b"# conflict").unwrap();
+    let mut raw = RawInput::default();
+    let viewport = raw.viewports.get_mut(&ViewportId::ROOT).unwrap();
+    viewport.minimized = Some(true);
+    viewport.events.push(ViewportEvent::Close);
+    let out = h.render(raw);
+    let commands = &out.viewport_output[&ViewportId::ROOT].commands;
+    assert!(commands.contains(&Window::CancelClose));
+    assert!(commands.contains(&Window::Minimized(false)));
+    assert!(h.app.dialog.is_some());
+}
+
+#[test]
+fn minimized_can_wake_for_a_finished_job_without_periodic_painting() {
+    let mut h = Harness::new();
+    for _ in 0..4 {
+        h.minimized_frame(true);
+    }
+    let (send, recv) = std::sync::mpsc::channel();
+    let job = thread::spawn(move || recv.recv().unwrap());
+    h.app.job = Some((Job::CableDownload, job));
+    let out = h.minimized_frame(true);
+    assert!(out.shapes.is_empty());
+    assert_eq!(
+        out.viewport_output[&ViewportId::ROOT].repaint_delay,
+        Duration::from_millis(100)
+    );
+    send.send(Err("test error".into())).unwrap();
+    let start = Instant::now();
+    while !h.app.job.as_ref().unwrap().1.is_finished() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        thread::yield_now();
+    }
+    let out = h.minimized_frame(true);
+    assert!(
+        out.viewport_output[&ViewportId::ROOT]
+            .commands
+            .contains(&Window::Minimized(false))
+    );
+    assert_eq!(h.app.dialog.as_ref().unwrap().body, "test error");
+}
+
+#[test]
+fn settings_languages_and_presets_are_clickable() {
+    let mut h = Harness::new();
+    h.click(958., 24.);
+    assert_eq!(h.app.drawer, Some(Page::Settings));
+    h.click(898., 128.);
+    assert_eq!(h.app.drawer, Some(Page::Languages));
+    h.click(900., 169.);
+    assert_eq!(h.app.settings.opts.language, 0);
+    h.click(900., 240.);
+    assert_eq!(h.app.settings.opts.visual, 1);
+    h.click(900., 556.);
+    assert_eq!(h.app.drawer, Some(Page::Windows));
+    h.click(1042., 38.);
+    assert_eq!(h.app.drawer, None);
+    h.click(870., 24.);
+    assert_eq!(h.app.drawer, Some(Page::Presets));
+    h.click(900., 290.);
+    assert_eq!(h.app.settings.mix, Mix::default().tone(3));
+    h.click(900., 556.);
+    assert_eq!(h.app.settings.favorite, Some(h.app.settings.mix));
+}
+
+#[test]
+fn lowering_bass_by_drag_and_double_click_keeps_volume_warnings_armed() {
+    let mut h = Harness::new();
+    let original = h.app.settings.mix;
+    let drag = |h: &mut Harness, dy: f32| {
+        let start = pos2(132., 155.);
+        let end = start + vec2(0., dy);
+        h.frame(vec![Event::PointerMoved(start)]);
+        h.frame(vec![Event::PointerButton {
+            pos: start,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        }]);
+        h.frame(vec![Event::PointerMoved(end)]);
+        h.frame(vec![Event::PointerButton {
+            pos: end,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }]);
+    };
+    drag(&mut h, -50.);
+    assert_eq!(h.app.settings.mix.bass, 16);
+    drag(&mut h, 30.);
+    assert!(h.app.dialog.is_none());
+    assert_eq!(h.app.settings.mix.bass, 10);
+    h.click(132., 155.);
+    h.click(132., 155.);
+    assert!(h.app.dialog.is_none());
+    assert_eq!(
+        h.app.settings.mix,
+        Mix {
+            bass: 0,
+            ..original
+        }
+    );
+    assert!(h.app.settings.opts.warnings && !h.app.allow);
+    h.app.edit(Mix {
+        master: 12,
+        ..h.app.settings.mix
+    });
+    assert!(h.app.dialog.is_some());
+}
+
+#[test]
+fn bass_cut_in_apo_keeps_target_and_cancels_steps_on_bypass() {
+    let mut h = Harness::new();
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    std::fs::write(dir.join("config.txt"), b"# test\r\n").unwrap();
+    let high = Mix {
+        bass: 24,
+        ..Mix::default()
+    };
+    h.app.settings.mix = high;
+    h.app.apo = Some(Apo::connect(dir, high).unwrap());
+    let target = Mix::default();
+    h.app.edit(target);
+    assert!(h.app.dialog.is_none());
+    h.app.flush().unwrap();
+    let intermediate = Apo::detect(dir).unwrap().unwrap().current();
+    assert!((1..24).contains(&intermediate.bass));
+    assert_eq!(h.app.settings.mix, target);
+    h.app.edit(Mix {
+        enabled: false,
+        ..target
+    });
+    let dialog = h
+        .app
+        .dialog
+        .take()
+        .expect("live profile still has compensation");
+    h.app.perform(dialog.task.unwrap()).unwrap();
+    assert!(h.app.apply_at.is_none());
+    assert!(!Apo::detect(dir).unwrap().unwrap().current().enabled);
+}
+
+#[test]
+fn gain_requires_permission_and_modal_blocks_the_eq() {
+    let mut h = Harness::new();
+    let original = h.app.settings.mix;
+    h.app.edit(Mix {
+        master: 18,
+        ..original
+    });
+    assert!(h.app.dialog.is_some());
+    h.frame(vec![]);
+    h.click(1023., 378.);
+    assert_eq!(h.app.settings.mix, original);
+    h.click(390., 386.);
+    assert!(h.app.dialog.is_none());
+    assert!(!h.app.allow);
+    h.click(1023., 378.);
+    // The stock bass preset attenuates by 11 dB. Bypass removes that
+    // compensation, so the original warning must appear here as well.
+    assert!(h.app.dialog.is_some());
+    h.click(600., 386.);
+    assert!(h.app.allow);
+    assert!(!h.app.settings.mix.enabled);
+}
+
+#[test]
+fn slider_publishes_to_apo_and_exit_preserves_last_adjustment() {
+    let mut h = Harness::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    std::fs::write(dir.join("config.txt"), b"# Test\r\n").unwrap();
+    h.app.apo = Some(Apo::connect(dir, h.app.settings.mix).unwrap());
+    h.click(115., 381.);
+    assert_eq!(h.app.settings.mix.bands[0], 5);
+    h.app.flush().unwrap();
+    assert_eq!(
+        Apo::detect(dir).unwrap().unwrap().current(),
+        h.app.settings.mix
+    );
+    h.click(206., 399.);
+    assert_eq!(h.app.settings.mix.bands[1], 2);
+    h.app.bypass_on_exit().unwrap();
+    let off = Apo::detect(dir).unwrap().unwrap().current();
+    assert_eq!(off.bands, h.app.settings.mix.bands);
+    assert!(!off.enabled);
+    assert_eq!(off.master, 0);
+}
+
+#[test]
+fn retry_exit_rechecks_a_conflicting_profile() {
+    let mut h = Harness::new();
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("config.txt");
+    std::fs::write(&config, b"# original").unwrap();
+    h.app.apo = Some(Apo::connect(temp.path(), h.app.settings.mix).unwrap());
+    let valid = std::fs::read(&config).unwrap();
+    h.app.settings.mix.bands[1] = 9;
+    h.app.apply_at = Some(Instant::now() + Duration::from_millis(150));
+    std::fs::write(&config, b"# changed").unwrap();
+    h.app.close(&h.ctx);
+    let dialog = h.app.dialog.take().unwrap();
+    assert_eq!(dialog.ok, "Retry");
+    assert!(!h.app.quitting);
+    h.app.perform(dialog.task.unwrap()).unwrap();
+    h.frame(vec![]);
+    assert!(!h.app.quitting);
+    assert!(h.app.apo.as_ref().unwrap().current().enabled);
+    std::fs::write(&config, valid).unwrap();
+    let retry = h.app.dialog.take().unwrap().task.unwrap();
+    h.app.perform(retry).unwrap();
+    h.frame(vec![]);
+    assert!(h.app.quitting);
+    let saved = Apo::detect(temp.path()).unwrap().unwrap().current();
+    assert!(!saved.enabled);
+    assert_eq!(saved.bands[1], 9);
+}
+
+#[test]
+fn main_windows_action_selects_setup_or_profile_before_optional_routing() {
+    let mut h = Harness::new();
+    h.app.drawer = Some(Page::Windows);
+    h.frame(vec![]);
+    h.click(889., 229.);
+    assert!(matches!(
+        h.app.dialog.take().unwrap().task,
+        Some(Task::Install)
+    ));
+    h.app.installed = true;
+    h.frame(vec![]);
+    h.click(889., 229.);
+    assert!(matches!(
+        h.app.dialog.take().unwrap().task,
+        Some(Task::Connect)
+    ));
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("config.txt"), b"# user filters\r\n").unwrap();
+    let off = Mix {
+        enabled: false,
+        ..Mix::default()
+    };
+    h.app.apo = Some(Apo::connect(tmp.path(), off).unwrap());
+    h.app.settings.mix = off;
+    h.frame(vec![]);
+    h.click(889., 229.);
+    assert!(Apo::detect(tmp.path()).unwrap().unwrap().current().enabled);
+    assert!(h.app.cable.is_none());
+    assert!(h.app.job.is_none());
+}
+
+#[test]
+fn uninstall_apo_requires_confirmation_and_cancel_preserves_the_profile() {
+    let mut h = Harness::new();
+    h.app.drawer = Some(Page::Windows);
+    h.frame(vec![]);
+    h.click(890., 353.);
+    assert!(h.app.dialog.is_none());
+
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("config.txt");
+    let profile = temp.path().join("SacredEqualizer.txt");
+    std::fs::write(&config, b"Include: another.txt\r\n").unwrap();
+    h.app.installed = true;
+    h.app.settings.opts.warnings = false;
+    h.app.apo = Some(Apo::connect(temp.path(), h.app.settings.mix).unwrap());
+    let before = (
+        std::fs::read(&config).unwrap(),
+        std::fs::read(&profile).unwrap(),
+    );
+    h.frame(vec![]);
+    h.click(890., 386.);
+    let prompt = h.app.dialog.as_ref().expect("uninstall must ask first");
+    assert_eq!(prompt.title, "Uninstall Equalizer APO?");
+    assert!(matches!(prompt.task, Some(Task::UninstallApo)));
+    assert!(h.app.job.is_none());
+    h.click(390., 390.);
+    assert!(h.app.dialog.is_none());
+    assert!(h.app.job.is_none());
+    assert_eq!(h.app.apo.as_ref().unwrap().current(), h.app.settings.mix);
+    assert_eq!(
+        before,
+        (
+            std::fs::read(&config).unwrap(),
+            std::fs::read(&profile).unwrap()
+        )
+    );
+}
+
+#[test]
+fn uninstall_apo_is_available_without_a_linked_or_readable_profile() {
+    let mut h = Harness::new();
+    h.app.drawer = Some(Page::Windows);
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("config.txt"), b"# no profile").unwrap();
+    for dir in [Some(temp.path().to_owned()), None] {
+        h.app.refresh_profile(dir, true).unwrap();
+        h.frame(vec![]);
+        h.click(890., 353.);
+        assert!(matches!(
+            h.app.dialog.take().unwrap().task,
+            Some(Task::UninstallApo)
+        ));
+        assert!(h.app.job.is_none());
+    }
+}
+
+#[test]
+fn uninstall_apo_drops_queued_writes_and_never_transfers_system_gain() {
+    let mut h = Harness::new();
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    std::fs::write(dir.join("config.txt"), b"# user filters").unwrap();
+    h.app.apo = Some(Apo::connect(dir, h.app.settings.mix).unwrap());
+    h.app.installed = true;
+    let target = Mix {
+        bass: 12,
+        master: 18,
+        drive_version: 4,
+        ..h.app.settings.mix
+    };
+    h.app.commit(target).unwrap();
+    assert!(h.app.apply_at.is_some());
+    // Simulate discovery after removal, even if the wizard left files behind.
+    let path = dir.join("SacredEqualizer.txt");
+    let before = std::fs::read(&path).unwrap();
+    h.app.refresh_profile(None, false).unwrap();
+    assert!(!h.app.installed && !h.app.uncertain_apo);
+    assert!(h.app.apo.is_none() && h.app.apply_at.is_none());
+    assert_eq!(
+        h.app.settings.mix,
+        Mix {
+            enabled: false,
+            master: 0,
+            drive_version: 0,
+            ..target
+        }
+    );
+    h.app.bypass_on_exit().unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), before);
+}
+
+#[test]
+fn manual_cable_exit_requires_confirmation() {
+    let mut h = Harness::new();
+    h.app.request_stop(true);
+    assert!(!h.app.quitting);
+    let task = h.app.dialog.take().unwrap().task.unwrap();
+    assert!(matches!(task, Task::StopCable { exit: true }));
+    h.app.perform(task).unwrap();
+    assert!(h.app.quitting);
+}
