@@ -7,6 +7,7 @@ obj/
 /SacredEqualizerSetup-*.exe
 /Uninstall.exe
 /SacredEqualizer.exe
+/SacredEqualizerRust.exe
 /target/
 /master/target/
 /.cargo/config.toml

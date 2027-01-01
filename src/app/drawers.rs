@@ -473,8 +473,25 @@ impl Studio {
             status
         };
         label(ui, x, 103., o.t(state), 13., o.accent(), true);
+        let name = if self.endpoint.name.is_empty() {
+            o.t("Выход неизвестен")
+        } else {
+            &self.endpoint.name
+        };
+        let output = format!("{} {}", o.t("Выход Windows:"), name);
+        let area = rect(x, 115., 322., 21.);
+        line(ui, area, &output, bold(12.), LIGHT, false);
+        ui.interact(area, ui.id().with("output"), Sense::hover())
+            .on_hover_text(&output);
+        let warning = self.installed.then(|| self.endpoint.warning()).flatten();
         let hint = if self.uncertain_apo {
             "Проверьте config.txt и нажмите «Проверить подключение»."
+        } else if self.installed && self.endpoint.effects == Effects::Disabled {
+            "Эффекты Windows выключены. Убавьте громкость и проверьте «Улучшения звука» для этого выхода."
+        } else if self.installed && self.endpoint.effects == Effects::Missing {
+            "APO не найден на этом выходе. Проверьте устройство в Device Selector."
+        } else if let Some(message) = warning {
+            message
         } else if linked {
             "Звук всех приложений на выбранных выходах. Если эффекта нет, проверьте устройства и улучшения звука Windows."
         } else if self.installed {
@@ -482,7 +499,12 @@ impl Studio {
         } else {
             "Виртуальный кабель не нужен. Установите Equalizer APO и выберите свои наушники или колонки в Device Selector."
         };
-        text_block(ui, x, 124., 322., o.t(hint), 13., MUTED);
+        let color = if warning.is_some() {
+            Color32::from_rgb(255, 176, 119)
+        } else {
+            MUTED
+        };
+        text_block(ui, x, 140., 322., o.t(hint), 12., color);
         let key = if self.uncertain_apo {
             "Проверить подключение"
         } else if !self.installed {
@@ -589,7 +611,7 @@ impl Studio {
     }
     pub(super) fn prompt(&mut self, ui: &mut Ui) {
         let o = self.settings.opts;
-        if self.job.is_some() {
+        if self.job.is_some() || self.intro_until.is_some() {
             ui.painter().rect_filled(
                 rect(0., 0., 1080., 628.),
                 0.,

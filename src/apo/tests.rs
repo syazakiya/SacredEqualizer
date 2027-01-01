@@ -9,6 +9,50 @@ fn fresh(data: &[u8]) -> TempDir {
 }
 
 #[test]
+fn wpf_zero_profile_round_trips_and_all_drives_have_one_guard() {
+    let zero = concat!(
+        "# Sacred Equalizer: managed profile\r\n# Sacred Equalizer\r\n# Sacred Master 4\r\n",
+        "Device: all\r\nStage: post-mix\r\nChannel: all\r\nPreamp: -13 dB\r\n",
+        "GraphicEQ: 20 4; 31 4; 45 8.2; 63 12; 80 7.82; 100 3.91; 125 0; 160 0; 200 0; ",
+        "250 0; 500 0; 1000 0; 2000 0; 4000 0; 8000 0; 16000 0\r\n",
+        "# Controls: 1,1,0,0,4,12,0,0,0,0,0,0,0,0\r\n"
+    );
+    let m = profile::decode(zero.as_bytes()).unwrap();
+    assert_eq!(profile::encode(m).unwrap(), zero.as_bytes());
+    for dll in [crate::platform::WPF_MODULE, crate::platform::RUST_MODULE] {
+        assert!(profile::active(m, dll).is_err());
+        for master in 1..=48 {
+            let next = Mix { master, ..m };
+            let text = String::from_utf8(profile::active(next, dll).unwrap()).unwrap();
+            assert_eq!(text.matches("VSTPlugin:").count(), 1);
+            assert!(text.contains("Preamp: -13 dB\r\n"));
+            assert_eq!(profile::decode(text.as_bytes()).unwrap(), next);
+        }
+    }
+}
+
+#[test]
+fn held_attenuation_requires_an_exact_match_and_is_removed_on_bypass() {
+    let tmp = fresh(b"# test");
+    let mix = Mix {
+        held_db: 16,
+        ..Mix::default().tone(1)
+    };
+    let mut link = Apo::connect(tmp.path(), mix).unwrap();
+    let target = tmp.path().join(PROFILE);
+    let current = fs::read_to_string(&target).unwrap();
+    assert_eq!(profile::decode(current.as_bytes()).unwrap(), mix);
+    assert!(profile::decode(current.replace("16 dB", "15 dB").as_bytes()).is_err());
+    assert!(profile::decode(current.replace("-27 dB", "+27 dB").as_bytes()).is_err());
+    link.bypass().unwrap();
+    assert_eq!(link.current().held_db, 0);
+    let off = fs::read_to_string(&target).unwrap();
+    assert!(off.lines().all(|l| l.starts_with('#')));
+    assert!(!off.contains("attenuation"));
+    assert!(files::notify(&target, current.as_bytes()).is_err());
+}
+
+#[test]
 fn clean_install_connect_update_and_unlink() {
     let original = b"Preamp: -6 dB\r\nInclude: example.txt";
     let tmp = fresh(original);
@@ -65,11 +109,14 @@ fn reconnect_uses_new_controls_and_keeps_backups() {
     let dir = tmp.path();
     let mut first = Apo::connect(dir, Mix::default()).unwrap();
     first
-        .apply(Mix {
-            master: 48,
-            drive_version: 4,
-            ..Mix::default()
-        })
+        .apply_with(
+            Mix {
+                master: 48,
+                drive_version: 4,
+                ..Mix::default()
+            },
+            || Some(crate::platform::WPF_MODULE),
+        )
         .unwrap();
     first.disconnect().unwrap();
     let second = Apo::connect(
@@ -259,14 +306,26 @@ fn only_v4_can_be_activated_and_legacy_boosts_require_reset() {
     assert!(!zero.contains("VSTPlugin:"));
     assert!(!link.needs_reset());
     assert!(
-        link.apply(Mix {
+        link.apply_test_module(Mix {
             drive_version: 3,
             ..mix
         })
         .is_err()
     );
-    assert!(link.apply(Mix { master: 49, ..mix }).is_err());
-    link.apply(mix).unwrap();
+    assert!(link.apply_test_module(Mix { master: 49, ..mix }).is_err());
+    assert!(link.apply_with(mix, || None).is_err());
+    assert!(link.apply_with(mix, || Some("other.dll")).is_err());
+    assert_eq!(fs::read_to_string(&target).unwrap(), zero);
+    link.apply_with(mix, || Some(crate::platform::RUST_MODULE))
+        .unwrap();
+    let rust = fs::read_to_string(&target).unwrap();
+    assert!(rust.contains("SacredMaster4Rust.dll Drive 1\r\n"));
+    assert!(Apo::detect(dir).unwrap().unwrap().needs_reset());
+    link.bypass().unwrap();
+    let off = fs::read_to_string(&target).unwrap();
+    assert!(!off.contains("VSTPlugin:") && !off.contains("Rust.dll"));
+    link.apply_with(mix, || Some(crate::platform::WPF_MODULE))
+        .unwrap();
     let active = fs::read_to_string(&target).unwrap();
     assert!(active.contains("VSTPlugin: Library SacredMaster4.dll Drive 1\r\n"));
     let loaded = Apo::detect(dir).unwrap().unwrap();

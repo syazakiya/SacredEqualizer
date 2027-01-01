@@ -7,5 +7,5 @@ cargo %*
 exit /b %errorlevel%
 :release
 cargo build --locked --release || exit /b 1
-copy /y "%CARGO_TARGET_DIR%\release\SacredEqualizer.exe" "%~dp0SacredEqualizer.exe" >nul || exit /b 1
-echo Ready: %~dp0SacredEqualizer.exe
+copy /y "%CARGO_TARGET_DIR%\release\SacredEqualizerRust.exe" "%~dp0SacredEqualizerRust.exe" >nul || exit /b 1
+echo Ready: %~dp0SacredEqualizerRust.exe

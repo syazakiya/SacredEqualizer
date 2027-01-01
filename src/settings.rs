@@ -121,8 +121,14 @@ impl Settings {
         if mode != Some("local") && (mix.master > 0 || mode.is_some()) {
             mix.enabled = false;
         }
-        if !mix.enabled || !(0..=6).contains(&mix.master) {
-            mix.master = 0;
+        // Neither imported WPF state nor a previous output authorizes boost.
+        mix.master = 0;
+        if mix.enabled && mode == Some("local") {
+            mix.held_db = at(9)
+                .parse()
+                .ok()
+                .filter(|v| (0..=37).contains(v))
+                .unwrap_or(0);
         }
         // Older snapshots only stored the favorite's curve (field 7).
         mix.legacy_bass = at(8) == "shelf";
@@ -179,7 +185,7 @@ impl Settings {
         let curve = |mix: Mix| if mix.legacy_bass { "shelf" } else { "punch" };
         let o = self.opts;
         format!(
-            "{}\r\n{}\r\n{},{},{},{},{},{},{drive},{},{}\r\n{mode}",
+            "{}\r\n{}\r\n{},{},{},{},{},{},{drive},{},{},{}\r\n{mode}",
             m.encode(),
             self.favorite.map(|s| s.encode()).unwrap_or_default(),
             o.theme,
@@ -189,7 +195,8 @@ impl Settings {
             o.warnings as u8,
             CODES[o.language],
             curve(f),
-            curve(m)
+            curve(m),
+            m.held_db
         )
     }
     pub fn backup_unreadable() -> io::Result<()> {
@@ -259,5 +266,19 @@ mod tests {
         assert_eq!(Settings::parse(&s.snapshot(false)).unwrap().mix.master, 0);
         let m = Settings::parse(&s.snapshot(true)).unwrap().mix;
         assert!(!m.enabled && m.master == 0);
+    }
+    #[test]
+    fn import_retains_wpf_preferences_but_never_arms_boost() {
+        let raw = "1,1,6,5,3,4,2,-1,-2,-1,0,1,2,1\r\n1,1,0,24,4,12,0,0,0,0,0,0,0,0\r\n3,1,1,0,0,ru,system4,punch\r\nlocal";
+        let mut settings = Settings::parse(raw).unwrap();
+        assert!(!settings.opts.warnings && settings.opts.language == 0);
+        assert_eq!(settings.favorite.unwrap().master, 24);
+        assert_eq!(settings.mix.master, 0);
+        assert_eq!(settings.mix.recall(settings.favorite.unwrap()).master, 0);
+        settings.mix.held_db = 12;
+        assert_eq!(
+            Settings::parse(&settings.snapshot(false)).unwrap(),
+            settings
+        );
     }
 }

@@ -6,6 +6,7 @@ use crate::{
     media::Media,
     meter::Meter,
     mix::Mix,
+    output::{Effects, Output},
     platform,
     player::Player,
     routing::{self, AudioApp, Route},
@@ -78,6 +79,7 @@ pub struct Preview {
     path: PathBuf,
     page: Option<Page>,
     installed: bool,
+    intro: bool,
     uninstall_prompt: bool,
     started: Instant,
     requested: bool,
@@ -99,7 +101,11 @@ impl Preview {
         Some(Self {
             path: args[1].clone().into(),
             page,
-            installed: matches!(mode, Some("windows-installed" | "uninstall")),
+            installed: matches!(
+                mode,
+                Some("windows-installed" | "uninstall" | "effects-off")
+            ),
+            intro: mode == Some("intro"),
             uninstall_prompt: mode == Some("uninstall"),
             started: Instant::now(),
             requested: false,
@@ -144,9 +150,12 @@ pub struct Studio {
     settings: Settings,
     controls: Controls,
     preview: Option<Preview>,
+    intro_until: Option<Instant>,
     player: Player,
     media: Option<Media>,
     meter: Option<Meter>,
+    endpoint: Output,
+    check_output_at: Option<Instant>,
     cover: Option<Cover>,
     apo: Option<Apo>,
     installed: bool,
@@ -174,6 +183,7 @@ pub struct Studio {
     unsaved: bool,
     protect_settings: bool,
     apply_at: Option<Instant>,
+    retry_until: Instant,
     job: Option<(Job, JoinHandle<Result<(), String>>)>,
 }
 impl Studio {
@@ -191,8 +201,24 @@ impl Studio {
             settings.opts.language = 0;
         }
         setup(ctx, settings.opts.reduce_motion);
+        let endpoint = if live {
+            Output::default()
+        } else {
+            Output {
+                id: "preview".into(),
+                name: "Наушники (USB Audio Device)".into(),
+                effects: if preview.as_ref().is_some_and(|p| p.installed) {
+                    Effects::Disabled
+                } else {
+                    Effects::Registered
+                },
+            }
+        };
         let mut s = Self {
             settings,
+            intro_until: None,
+            endpoint,
+            check_output_at: live.then(|| Instant::now() + Duration::from_secs(1)),
             installed: preview.as_ref().is_some_and(|p| p.installed),
             preview,
             controls: Controls::default(),
@@ -232,6 +258,7 @@ impl Studio {
             unsaved: false,
             protect_settings: loaded.is_err(),
             apply_at: None,
+            retry_until: Instant::now(),
             job: None,
         };
         if let Err(e) = loaded {
@@ -243,13 +270,67 @@ impl Studio {
         if s.preview.as_ref().is_some_and(|p| p.uninstall_prompt) {
             s.ask_uninstall();
         }
+        if s.dialog.is_none()
+            && ((live && !s.settings.opts.reduce_motion)
+                || s.preview.as_ref().is_some_and(|p| p.intro))
+        {
+            s.intro_until = Some(Instant::now() + Duration::from_millis(820));
+        }
         s.sync_audio();
         s
     }
     fn detect(&mut self) -> Result<(), String> {
+        self.check_output()?;
         let dir = apo::config_dir();
         let installed = dir.is_some() || platform::apo_registered();
         self.refresh_profile(dir, installed)
+    }
+    fn check_output(&mut self) -> Result<(), String> {
+        if self.check_output_at.is_none() {
+            return Ok(());
+        }
+        self.check_output_at = Some(Instant::now() + Duration::from_secs(1));
+        self.observe_output(Output::read())
+    }
+    fn observe_output(&mut self, next: Output) -> Result<(), String> {
+        let changed = self.endpoint.changed(&next);
+        self.endpoint = next;
+        if !changed || self.cable.is_some() {
+            return Ok(());
+        }
+        // A pending gesture or a confirmation belongs to the previous output.
+        self.allow = false;
+        self.controls = Controls::default();
+        if matches!(self.dialog.as_ref().and_then(|d| d.task.as_ref()), Some(Task::Edit(m)) if m.enabled)
+        {
+            self.dialog = None;
+        }
+        let Some(profile) = self.apo.as_mut() else {
+            self.settings.mix.master = 0;
+            self.sync_audio();
+            return Ok(());
+        };
+        if self.uncertain_apo
+            || matches!(
+                self.dialog.as_ref().and_then(|d| d.task.as_ref()),
+                Some(Task::ResetMaster(_))
+            )
+        {
+            return Ok(());
+        }
+        let live = profile.current();
+        // Discard queued active edits. Only remove a boost started in this
+        // session; never publish a new curve or re-enable a bypassed profile.
+        if self.apply_at.take().is_some() {
+            self.settings.mix = live;
+        }
+        if live.uses_system_effect() {
+            let zero = Mix { master: 0, ..live };
+            let result = profile.apply(zero);
+            self.settings.mix = profile.current();
+            result?;
+        }
+        Ok(())
     }
     fn refresh_profile(&mut self, dir: Option<PathBuf>, installed: bool) -> Result<(), String> {
         self.installed = installed;
@@ -268,10 +349,6 @@ impl Studio {
             return Ok(());
         };
         self.flush()?;
-        // Do not replace the requested dial position with an intermediate APO step.
-        if self.apply_at.is_some() {
-            return Ok(());
-        }
         let profile = match Apo::detect(&dir) {
             Ok(profile) => {
                 self.uncertain_apo = false;
@@ -287,7 +364,7 @@ impl Studio {
             if self
                 .apo
                 .as_ref()
-                .is_some_and(|existing| existing.current() == p.current())
+                .is_some_and(|existing| existing.unchanged(p))
                 && self.settings.mix == p.current()
             {
                 self.apo = profile;
@@ -318,6 +395,7 @@ impl Studio {
             enabled: false,
             master: 0,
             drive_version: 0,
+            held_db: 0,
             ..self.settings.mix
         };
         self.sync_audio();
@@ -342,23 +420,26 @@ impl Studio {
         );
     }
     fn flush(&mut self) -> Result<(), String> {
+        if self.apply_at.is_some() && self.settings.mix.enabled {
+            self.check_output()?;
+        }
         if self.apply_at.take().is_none() {
             return Ok(());
         }
         let Some(profile) = &mut self.apo else {
             return Ok(());
         };
-        let m = profile.current().system_step(self.settings.mix);
-        let result = if m.uses_system_effect() && !platform::module_ready() {
-            Err(self.settings.opts.t("Модуль Sacred Master недоступен. Подключите его заново или отключите усилитель.").into())
+        let m = self.settings.mix;
+        let result = if m.uses_system_effect()
+            && let Some(reason) = self.endpoint.warning()
+        {
+            Err(reason.to_owned())
         } else {
             profile.apply(m)
         };
         if result.is_err() {
             self.settings.mix = profile.current();
             self.sync_audio();
-        } else if m != self.settings.mix {
-            self.apply_at = Some(Instant::now() + Duration::from_millis(100));
         }
         result
     }
@@ -368,6 +449,7 @@ impl Studio {
         self.sync_audio();
         self.feedback = None;
         if self.apo.is_some() {
+            self.retry_until = Instant::now() + Duration::from_millis(640);
             self.apply_at = Some(Instant::now() + Duration::from_millis(165));
             if !m.enabled || m.master < old.master || !old.enabled {
                 self.flush()?;
@@ -399,6 +481,13 @@ impl Studio {
         if !m.enabled || !current.enabled {
             m.master = 0;
         }
+        if self.apo.is_some()
+            && m.master > 0
+            && let Some(message) = self.endpoint.warning()
+        {
+            self.error(message.to_owned());
+            return;
+        }
         if self.apo.is_some() && m.master > 0 && m.drive_version != 4 {
             self.toggle_master();
             return;
@@ -406,19 +495,40 @@ impl Studio {
         if m == current {
             return;
         }
-        // During a gradual APO release the dial is already at its target. Check
-        // other edits against the live profile too, especially bypass and reset.
-        let live_risk = !current.lowers_bass_only(m)
-            && self.apo.as_ref().is_some_and(|profile| {
-                let live = profile.current();
-                live.lowers_bass_only(current) && live.needs_warning(m, true)
-            });
+        let system = self.apo.is_some();
+        m = current.protect_cut(m, system);
+        // Several small wheel changes may be coalesced into a single large
+        // change by the profile writer. Compare with the published mix too.
+        let live_risk = self.apo.as_ref().is_some_and(|profile| {
+            let live = profile.current();
+            m.held_db = m.held_db.max(live.protect_cut(m, true).held_db);
+            live.needs_warning(m, true)
+        });
+        if !m.enabled {
+            // Never send an active edit behind the power-off confirmation.
+            self.apply_at = None;
+        }
         if (current.needs_warning(m, self.apo.is_some()) || live_risk) && self.warn(Task::Edit(m)) {
+            if !m.enabled
+                && let Some(profile) = &self.apo
+            {
+                self.settings.mix = profile.current();
+            }
             return;
         }
         if let Err(e) = self.commit(m) {
             self.error(e);
         }
+    }
+    fn release_headroom(&mut self) -> Result<(), String> {
+        self.flush()?;
+        let mut m = self.settings.mix;
+        if m.enabled && m.held_db > 0 {
+            m.held_db = (m.held_db - 2).max(0);
+            self.commit(m)?;
+            self.flush()?;
+        }
+        Ok(())
     }
     fn warn(&mut self, task: Task) -> bool {
         if self.allow || !self.settings.opts.warnings {
@@ -476,6 +586,8 @@ impl Studio {
             m.master = 0;
             m.drive_version = 0;
             self.edit(m);
+        } else if let Some(message) = self.endpoint.warning() {
+            self.error(message.to_owned());
         } else {
             self.ask("Подключить усилитель",self.settings.opts.t("Поставьте музыку на паузу и убавьте громкость. Windows запросит установку Sacred Master 4 для Equalizer APO. Усиление начнётся с 0 дБ.").into(),"Подключить",Task::Master);
         }
@@ -626,7 +738,7 @@ impl Studio {
         if matches!(self.job, Some((Job::UninstallApo, _)))
             || matches!(
                 self.dialog.as_ref().and_then(|d| d.task.as_ref()),
-                Some(Task::RetryExit)
+                Some(Task::RetryExit | Task::Disconnect | Task::UninstallApo)
             )
         {
             None
@@ -634,8 +746,33 @@ impl Studio {
             self.apply_at
         }
     }
+    fn apply_due(&mut self) {
+        let now = Instant::now();
+        if self.quitting || !self.pending_apply().is_some_and(|at| now >= at) {
+            return;
+        }
+        let requested = self.settings.mix;
+        let original = self.endpoint.clone();
+        if let Err(e) = self.flush() {
+            if e == apo::BUSY
+                && requested.enabled
+                && now < self.retry_until
+                && !original.changed(&self.endpoint)
+            {
+                // Only this one pending slot can be retried. A new edit,
+                // power-off, output change or exit supersedes it immediately.
+                self.settings.mix = requested;
+                self.apply_at = Some(now + Duration::from_millis(45));
+            } else {
+                self.error(e);
+            }
+        }
+    }
     fn tick(&mut self) -> Result<(), String> {
         let now = Instant::now();
+        if self.check_output_at.is_some_and(|at| now >= at) {
+            self.check_output()?;
+        }
         if self.refresh_at.is_some_and(|at| now >= at) {
             self.refresh_at = None;
             if self.job.is_none()
@@ -680,9 +817,6 @@ impl Studio {
                     })?;
                 }
             }
-        }
-        if self.pending_apply().is_some_and(|t| now >= t) {
-            self.flush()?;
         }
         if self.save_at.is_some_and(|t| now >= t) {
             self.save()?;
@@ -771,13 +905,13 @@ impl Studio {
             return Ok(());
         };
         // Keep the most recent wheel gesture, but never publish a pending boost on exit.
-        if self.apply_at.is_some() {
+        self.apply_at = None;
+        if self.settings.mix != p.current() {
             p.apply(Mix {
                 enabled: false,
                 master: 0,
                 ..self.settings.mix
             })?;
-            self.apply_at = None;
             Ok(())
         } else {
             p.bypass()
@@ -794,6 +928,21 @@ impl Studio {
         mark(ui.painter(), 21., 13., 22., None);
         label(ui, 52., 22., "Sacred Equalizer", 15., LIGHT, true);
         label(ui, 177., 22., env!("CARGO_PKG_VERSION"), 11., MUTED, false);
+        if self.installed
+            && self.cable.is_none()
+            && let Some(message) = self.endpoint.warning()
+        {
+            let warning = format!("{}  ›", o.t(message));
+            if button(
+                ui,
+                rect(506., 9., 292., 30.),
+                &warning,
+                CLEAR,
+                Color32::from_rgb(255, 176, 119),
+            ) {
+                self.drawer = Some(Page::Windows);
+            }
+        }
         if button(ui, rect(818., 9., 110., 30.), o.t("Пресеты"), TILE, LIGHT) {
             self.drawer = Some(Page::Presets);
         }
@@ -815,7 +964,9 @@ impl Studio {
         let m = self.settings.mix;
         let o = self.settings.opts;
         self.header(ui);
-        let levels = if self.preview.is_some() {
+        let levels = if self.intro_until.is_some() {
+            [0.; 40]
+        } else if self.preview.is_some() {
             Preview::signal()
         } else if o.visual == 2 {
             [0.; 40]
@@ -842,6 +993,22 @@ impl Studio {
             Some(Action::Master) => self.toggle_master(),
             None => {}
         }
+        if m.enabled && m.held_db > 0 {
+            let text = format!(
+                "{} −{} {}  ·  {} +{} {}",
+                o.t("Компенсация:"),
+                m.held_db,
+                o.t("дБ"),
+                o.t("Вернуть"),
+                m.held_db.min(2),
+                o.t("дБ")
+            );
+            if button(ui, rect(384., 251., 312., 28.), &text, TILE, LIGHT)
+                && let Err(e) = self.release_headroom()
+            {
+                self.error(e);
+            }
+        }
         if let Err(e) = self.transport(ui) {
             self.error(e);
         }
@@ -863,6 +1030,8 @@ impl Studio {
             self.pending_apply(),
             self.save_at,
             self.refresh_at,
+            self.check_output_at
+                .filter(|_| !self.minimized || self.settings.mix.master > 0),
             self.feedback.map(|(t, _)| t),
         ]
         .into_iter()
@@ -910,12 +1079,26 @@ impl eframe::App for Studio {
                 .any(|e| matches!(e, Event::WindowFocused(true)))
         }) {
             self.refresh_at = Some(Instant::now() + Duration::from_millis(350));
+            if self.check_output_at.is_some() {
+                self.check_output_at = Some(Instant::now());
+            }
         }
         let had_dialog = self.dialog.is_some();
         if let Err(e) = self.tick() {
             self.error(e);
         }
-        let active = !self.minimized && !self.player.loaded();
+        if let Some(end) = self.intro_until {
+            if Instant::now() >= end
+                || self.dialog.is_some()
+                || self.minimized
+                || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+            {
+                self.intro_until = None;
+            } else {
+                repaint_after(ctx, Duration::from_millis(16));
+            }
+        }
+        let active = self.intro_until.is_none() && !self.minimized && !self.player.loaded();
         if let Some(r) = &self.media {
             r.active(active);
         }
@@ -923,6 +1106,7 @@ impl eframe::App for Studio {
             m.active(active && self.settings.opts.visual != 2 && self.cable.is_none());
         }
         if self.minimized {
+            self.apply_due();
             if !had_dialog && self.dialog.is_some() {
                 crate::tray::show(ctx);
             }
@@ -934,7 +1118,7 @@ impl eframe::App for Studio {
         if zoom > 0.2 && (zoom - ctx.zoom_factor()).abs() > 0.002 {
             ctx.set_zoom_factor(zoom);
         }
-        let busy = self.job.is_some();
+        let busy = self.job.is_some() || self.intro_until.is_some();
         let modal = self.dialog.is_some();
         let open = self.drawer.is_some();
         if !busy
@@ -960,6 +1144,9 @@ impl eframe::App for Studio {
                 self.drawers(ui);
                 self.prompt(ui);
             });
+        // Process clicks (especially power-off / X) before a write whose
+        // deadline happened to fall in this frame.
+        self.apply_due();
         self.schedule(ctx);
     }
 }

@@ -35,6 +35,8 @@ pub struct Mix {
     pub bands: [i32; 10],
     pub legacy_bass: bool,
     pub drive_version: i32,
+    /// Extra attenuation retained after a large cut. Never released on a timer.
+    pub held_db: i32,
 }
 
 impl Default for Mix {
@@ -47,6 +49,7 @@ impl Default for Mix {
             bands: [0; 10],
             legacy_bass: false,
             drive_version: 0,
+            held_db: 0,
         }
     }
 }
@@ -104,11 +107,12 @@ impl Mix {
     }
     pub fn reserve(&self) -> i32 {
         let peak = self.peak();
-        if self.auto && peak > 0. {
-            peak.ceil() as i32 + 1
-        } else {
-            0
-        }
+        self.held_db
+            + if self.auto && peak > 0. {
+                peak.ceil() as i32 + 1
+            } else {
+                0
+            }
     }
     pub fn preamp(&self) -> i32 {
         self.master.min(48) - self.reserve()
@@ -120,7 +124,7 @@ impl Mix {
         } else {
             self.preamp()
         };
-        dry.min(-(self.peak().max(0.).ceil() as i32))
+        dry.min(-(self.peak().max(0.).ceil() as i32) - self.held_db)
     }
     pub fn uses_system_effect(&self) -> bool {
         self.enabled && self.master > 0 && self.drive_version != 0
@@ -142,43 +146,30 @@ impl Mix {
     pub fn boosted(&self) -> bool {
         self.enabled && (self.master > 0 || !self.auto || self.peak() + self.preamp() as f64 > 0.)
     }
-    pub fn lowers_bass_only(&self, next: Self) -> bool {
-        // At zero both curves are identical. A curve switch at a nonzero
-        // setting can raise individual frequencies even as the dial goes down.
-        next.bass < self.bass
-            && (next.bass == 0 || self.legacy_bass == next.legacy_bass)
-            && next
-                == Self {
-                    bass: next.bass,
-                    legacy_bass: next.legacy_bass,
-                    ..*self
-                }
-    }
-
-    /// APO reloads a whole profile at once. Release compensation in small
-    /// increments, each a valid profile that can be read back after interruption.
-    pub fn system_step(&self, target: Self) -> Self {
-        if self.enabled && self.lowers_bass_only(target) {
-            let limit = self.system_preamp() + 3;
-            for bass in target.bass..self.bass {
-                let step = if bass == target.bass {
-                    target
-                } else {
-                    Self { bass, ..*self }
-                };
-                if step.system_preamp() <= limit {
-                    return step;
-                }
-            }
+    /// A cut can remove up to 37 dB of protective attenuation in one gesture.
+    /// Keep the previous dry level for large changes. Reuse that headroom when
+    /// the curve rises again, without stacking attenuation or limiting Master.
+    pub fn protect_cut(self, mut next: Self, system: bool) -> Self {
+        if !self.enabled || !next.enabled {
+            next.held_db = 0;
+            return next;
         }
-        target
+        let attenuation = |m: Self| {
+            if system {
+                -m.system_preamp()
+            } else {
+                m.reserve()
+            }
+        };
+        let previous = attenuation(self);
+        next.held_db = 0;
+        let diff = previous - attenuation(next);
+        if diff > 2 || self.held_db > 0 {
+            next.held_db = diff.clamp(0, 37);
+        }
+        next
     }
     pub fn needs_warning(&self, next: Self, system: bool) -> bool {
-        // Reducing bass can return headroom to the other frequencies. Both
-        // backends ease that change without granting permission for later edits.
-        if self.lowers_bass_only(next) {
-            return false;
-        }
         let jump = next.level(system) - self.level(system);
         let lowering = next.enabled && self.enabled && next.master < self.master && jump <= 0;
         jump >= 6
@@ -254,7 +245,11 @@ mod tests {
                     };
                     for bass in [23, 10, 0] {
                         let low = Mix { bass, ..high };
-                        assert!(!high.needs_warning(low, system));
+                        let safe = high.protect_cut(low, system);
+                        assert!(safe.level(system) - high.level(system) <= 2);
+                        if low.level(system) - high.level(system) >= 6 {
+                            assert!(high.needs_warning(low, system));
+                        }
                         assert!(high.needs_warning(Mix { master: 18, ..low }, system));
                         assert!(high.needs_warning(
                             Mix {
@@ -290,10 +285,10 @@ mod tests {
     }
 
     #[test]
-    fn bass_recovery_limits_each_system_preamp_step() {
+    fn bass_cut_keeps_the_dry_level_until_manual_release() {
         for auto in [true, false] {
             for legacy_bass in [true, false] {
-                let mut live = Mix {
+                let live = Mix {
                     bass: 24,
                     auto,
                     legacy_bass,
@@ -304,13 +299,22 @@ mod tests {
                     legacy_bass: false,
                     ..live
                 };
-                while live != target {
-                    let step = live.system_step(target);
-                    assert!(step.bass < live.bass && step.bass >= target.bass);
-                    assert!(step.system_preamp() - live.system_preamp() <= 3);
-                    assert!(step.peak() + step.system_preamp() as f64 <= 0.);
-                    live = step;
-                }
+                let cut = live.protect_cut(target, true);
+                assert_eq!(cut.bass, 0);
+                assert_eq!(cut.system_preamp(), live.system_preamp());
+                assert_eq!(cut.protect_cut(live, true), live);
+                assert_eq!(cut.protect_cut(cut, true), cut);
+                assert_eq!(
+                    cut.protect_cut(
+                        Mix {
+                            enabled: false,
+                            ..cut
+                        },
+                        true
+                    )
+                    .held_db,
+                    0
+                );
             }
         }
     }

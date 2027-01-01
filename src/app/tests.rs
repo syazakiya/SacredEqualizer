@@ -115,7 +115,7 @@ fn repaint_budget_active_spectrum_waits_for_tick_even_on_fast_displays() {
 }
 
 #[test]
-fn minimized_still_services_apo_steps_and_close_confirmation() {
+fn minimized_applies_once_and_services_close_confirmation() {
     let mut h = Harness::new();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("config.txt"), b"# temporary").unwrap();
@@ -124,13 +124,12 @@ fn minimized_still_services_apo_steps_and_close_confirmation() {
         ..Mix::default()
     };
     h.app.apo = Some(Apo::connect(dir.path(), high).unwrap());
-    h.app.settings.mix = Mix::default();
+    h.app.settings.mix = high.protect_cut(Mix::default(), true);
     h.app.apply_at = Some(Instant::now());
-    let out = h.minimized_frame(true);
+    h.minimized_frame(true);
     let next = h.app.apo.as_ref().unwrap().current();
-    assert!(next.enabled && (1..24).contains(&next.bass));
-    assert!(h.app.apply_at.is_some());
-    assert!(out.viewport_output[&ViewportId::ROOT].repaint_delay <= Duration::from_millis(100));
+    assert!(next.enabled && next.bass == 0 && next.system_preamp() == high.system_preamp());
+    assert!(h.app.apply_at.is_none());
     std::fs::write(dir.path().join("config.txt"), b"# conflict").unwrap();
     let mut raw = RawInput::default();
     let viewport = raw.viewports.get_mut(&ViewportId::ROOT).unwrap();
@@ -226,13 +225,18 @@ fn lowering_bass_by_drag_and_double_click_keeps_volume_warnings_armed() {
     h.click(132., 155.);
     h.click(132., 155.);
     assert!(h.app.dialog.is_none());
+    let cut = h.app.settings.mix;
+    assert!(cut.held_db > 0);
     assert_eq!(
-        h.app.settings.mix,
+        cut,
         Mix {
             bass: 0,
+            held_db: cut.held_db,
             ..original
         }
     );
+    h.click(530., 263.);
+    assert_eq!(h.app.settings.mix.held_db, cut.held_db - 2);
     assert!(h.app.settings.opts.warnings && !h.app.allow);
     h.app.edit(Mix {
         master: 12,
@@ -242,7 +246,7 @@ fn lowering_bass_by_drag_and_double_click_keeps_volume_warnings_armed() {
 }
 
 #[test]
-fn bass_cut_in_apo_keeps_target_and_cancels_steps_on_bypass() {
+fn bass_cut_in_apo_holds_the_dry_gain_until_explicit_release() {
     let mut h = Harness::new();
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
@@ -257,9 +261,15 @@ fn bass_cut_in_apo_keeps_target_and_cancels_steps_on_bypass() {
     h.app.edit(target);
     assert!(h.app.dialog.is_none());
     h.app.flush().unwrap();
-    let intermediate = Apo::detect(dir).unwrap().unwrap().current();
-    assert!((1..24).contains(&intermediate.bass));
-    assert_eq!(h.app.settings.mix, target);
+    let cut = Apo::detect(dir).unwrap().unwrap().current();
+    assert_eq!(cut.bass, 0);
+    assert_eq!(cut.system_preamp(), high.system_preamp());
+    assert_eq!(h.app.settings.mix, cut);
+    assert!(h.app.apply_at.is_none());
+    h.app.release_headroom().unwrap();
+    let restored = Apo::detect(dir).unwrap().unwrap().current();
+    assert_eq!(restored.system_preamp(), high.system_preamp() + 2);
+    assert!(h.app.apply_at.is_none());
     h.app.edit(Mix {
         enabled: false,
         ..target
@@ -272,6 +282,142 @@ fn bass_cut_in_apo_keeps_target_and_cancels_steps_on_bypass() {
     h.app.perform(dialog.task.unwrap()).unwrap();
     assert!(h.app.apply_at.is_none());
     assert!(!Apo::detect(dir).unwrap().unwrap().current().enabled);
+    let off = std::fs::read_to_string(dir.join("SacredEqualizer.txt")).unwrap();
+    assert!(off.contains("# Bypass") && !off.contains("Held attenuation"));
+}
+
+#[test]
+fn default_output_change_drops_queued_boost_and_stale_confirmation() {
+    let mut h = Harness::new();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.txt"), b"# test").unwrap();
+    let headphones = h.app.endpoint.clone();
+    let speakers = Output {
+        id: "speakers".into(),
+        ..headphones.clone()
+    };
+    let zero = Mix {
+        drive_version: 4,
+        ..Mix::default()
+    };
+    let boost = Mix { master: 48, ..zero };
+    h.app.settings.mix = zero;
+    h.app.settings.opts.visual = 2;
+    h.app.apo = Some(Apo::connect(dir.path(), zero).unwrap());
+    h.app.edit(boost);
+    assert!(h.app.dialog.is_some());
+    h.app.observe_output(speakers.clone()).unwrap();
+    assert!(h.app.dialog.is_none());
+    h.app.settings.opts.warnings = false;
+    h.app.edit(boost);
+    assert!(h.app.apply_at.is_some());
+    h.app.observe_output(headphones.clone()).unwrap();
+    assert!(h.app.apply_at.is_none());
+    assert_eq!(h.app.settings.mix, zero);
+    h.app
+        .observe_output(Output {
+            effects: Effects::Disabled,
+            ..headphones.clone()
+        })
+        .unwrap();
+    h.app.edit(boost);
+    assert!(h.app.dialog.take().unwrap().task.is_none());
+    assert!(h.app.apply_at.is_none());
+    h.app.observe_output(headphones).unwrap();
+    h.app.flush().unwrap();
+    assert_eq!(Apo::detect(dir.path()).unwrap().unwrap().current(), zero);
+    assert!(!h.app.settings.opts.warnings);
+}
+
+#[test]
+fn locked_bass_write_is_cancelled_and_bypass_outlasts_the_lock() {
+    use std::{fs, os::windows::fs::OpenOptionsExt};
+    let mut h = Harness::new();
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("config.txt"), b"# test").unwrap();
+    let initial = h.app.settings.mix;
+    h.app.apo = Some(Apo::connect(dir.path(), initial).unwrap());
+    h.app.settings.opts.warnings = false;
+    let target = dir.path().join("SacredEqualizer.txt");
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&target)
+        .unwrap();
+    h.app.edit(Mix {
+        bass: 23,
+        ..initial
+    });
+    h.app.apply_at = Some(Instant::now());
+    h.app.apply_due();
+    assert!(h.app.apply_at.is_some() && h.app.dialog.is_none());
+    assert_eq!(h.app.apo.as_ref().unwrap().current(), initial);
+    let reader = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(460));
+        drop(lock);
+    });
+    h.app.edit(Mix {
+        enabled: false,
+        ..h.app.settings.mix
+    });
+    reader.join().unwrap();
+    assert!(h.app.dialog.is_none() && h.app.apply_at.is_none());
+    h.app.apply_due();
+    let off = fs::read_to_string(target).unwrap();
+    assert!(off.contains("# Bypass") && !off.contains("GraphicEQ:"));
+    assert_eq!(Apo::detect(dir.path()).unwrap().unwrap().current().bass, 23);
+}
+
+#[test]
+fn output_change_clears_active_master_without_arming_it_on_return() {
+    let mut h = Harness::new();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.txt"), b"# test").unwrap();
+    let zero = Mix {
+        drive_version: 4,
+        ..Mix::default().tone(1)
+    };
+    let boost = Mix { master: 48, ..zero };
+    let mut profile = Apo::connect(dir.path(), zero).unwrap();
+    profile.apply_test_module(boost).unwrap();
+    h.app.apo = Some(profile);
+    h.app.settings.mix = boost;
+    let original = h.app.endpoint.clone();
+    h.app
+        .observe_output(Output {
+            name: "renamed".into(),
+            ..original.clone()
+        })
+        .unwrap();
+    assert_eq!(h.app.settings.mix, boost);
+    h.app.observe_output(Output::default()).unwrap();
+    assert_eq!(h.app.settings.mix, zero);
+    h.app.observe_output(original).unwrap();
+    assert_eq!(Apo::detect(dir.path()).unwrap().unwrap().current(), zero);
+    let text = std::fs::read_to_string(dir.path().join("SacredEqualizer.txt")).unwrap();
+    assert!(!text.contains("VSTPlugin:") && text.contains("GraphicEQ:"));
+}
+
+#[test]
+fn bypass_cancels_a_queued_bass_edit_before_the_warning() {
+    let mut h = Harness::new();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.txt"), b"# test").unwrap();
+    let old = h.app.settings.mix;
+    h.app.apo = Some(Apo::connect(dir.path(), old).unwrap());
+    h.app.edit(Mix { bass: 16, ..old });
+    assert!(h.app.apply_at.is_some());
+    h.app.edit(Mix {
+        enabled: false,
+        ..h.app.settings.mix
+    });
+    assert!(h.app.apply_at.is_none());
+    h.app.flush().unwrap();
+    assert_eq!(Apo::detect(dir.path()).unwrap().unwrap().current(), old);
+    let task = h.app.dialog.take().unwrap().task.unwrap();
+    h.app.perform(task).unwrap();
+    let off = Apo::detect(dir.path()).unwrap().unwrap().current();
+    assert!(!off.enabled && off.bass == 16 && off.master == 0);
 }
 
 #[test]

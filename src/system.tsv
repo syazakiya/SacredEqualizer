@@ -1,4 +1,13 @@
 EQ Windows  ›	Windows EQ  ›	EQ de Windows  ›	Windows-EQ  ›	EQ Windows  ›	EQ do Windows  ›
+Выход Windows:	Windows output:	Salida de Windows:	Windows-Ausgabe:	Sortie Windows :	Saída do Windows:
+Вернуть	Restore	Recuperar	Zurück	Rétablir	Restaurar
+Профиль APO занят. Повторите попытку.	APO profile is busy. Try again.	El perfil APO está ocupado. Inténtalo de nuevo.	APO-Profil belegt. Erneut versuchen.	Le profil APO est occupé. Réessayez.	O perfil APO está ocupado. Tente novamente.
+Выход неизвестен	Output unknown	Salida desconocida	Ausgabe unbekannt	Sortie inconnue	Saída desconhecida
+Эффекты Windows выключены	Windows audio effects are off	Efectos de Windows desactivados	Windows-Effekte deaktiviert	Effets Windows désactivés	Efeitos do Windows desativados
+APO не найден на этом выходе	APO not found on this output	APO no detectado en esta salida	Kein APO an diesem Ausgang	APO introuvable sur cette sortie	APO não encontrado nesta saída
+Не удалось проверить эффекты	Could not check audio effects	No se pudieron verificar los efectos	Effekte nicht überprüfbar	Vérification des effets impossible	Não foi possível verificar os efeitos
+Эффекты Windows выключены. Убавьте громкость и проверьте «Улучшения звука» для этого выхода.	Windows audio effects are off. Lower the volume and check Audio enhancements for this output.	Efectos de Windows desactivados. Baja el volumen y revisa las mejoras de audio de esta salida.	Windows-Effekte deaktiviert. Lautstärke senken und Audioverbesserungen für diesen Ausgang prüfen.	Effets Windows désactivés. Baissez le volume et vérifiez les améliorations audio de cette sortie.	Efeitos do Windows desativados. Abaixe o volume e confira os aprimoramentos de áudio desta saída.
+APO не найден на этом выходе. Проверьте устройство в Device Selector.	APO not found on this output. Check the device in Device Selector.	APO no detectado en esta salida. Revisa el dispositivo en Device Selector.	Kein APO an diesem Ausgang. Gerät in Device Selector prüfen.	APO introuvable sur cette sortie. Vérifiez le périphérique dans Device Selector.	APO não encontrado nesta saída. Verifique o dispositivo no Device Selector.
 Установить Equalizer APO	Install Equalizer APO	Instalar Equalizer APO	Equalizer APO installieren	Installer Equalizer APO	Instalar Equalizer APO
 Удалить Equalizer APO	Uninstall Equalizer APO	Desinstalar Equalizer APO	Equalizer APO deinstallieren	Désinstaller Equalizer APO	Desinstalar Equalizer APO
 Удалить Equalizer APO?	Uninstall Equalizer APO?	¿Desinstalar Equalizer APO?	Equalizer APO deinstallieren?	Désinstaller Equalizer APO ?	Desinstalar Equalizer APO?

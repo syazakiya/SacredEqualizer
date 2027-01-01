@@ -28,7 +28,10 @@ use winreg::{
     enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY},
 };
 
-const MODULE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/SacredMaster4.dll"));
+const MODULE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/SacredMaster4Rust.dll"));
+const WPF_HASH: &str = "0968D40E263870E72B78E428CBEB1C70FBB16EB5DF369955A64D9744C765227E";
+pub const WPF_MODULE: &str = "SacredMaster4.dll";
+pub const RUST_MODULE: &str = "SacredMaster4Rust.dll";
 pub const INSTALL_MODULE: &str = "--install-master-module";
 const INSTALL_URL: &str =
     "https://downloads.sourceforge.net/project/equalizerapo/1.4.2/EqualizerAPO-x64-1.4.2.exe";
@@ -266,14 +269,30 @@ fn destination() -> io::Result<PathBuf> {
             "Sacred Master: Equalizer APO x64 → Program Files\\EqualizerAPO\\VSTPlugins",
         ));
     }
-    Ok(folder.join("SacredMaster4.dll"))
+    Ok(folder.join(RUST_MODULE))
+}
+fn resolve_module(rust: &Path) -> Option<&'static str> {
+    // Reuse the exact released WPF effect where present. Never overwrite a
+    // module used by another player or consider a namesake sufficient.
+    let wpf = rust.with_file_name(WPF_MODULE);
+    if ordinary(&wpf)
+        && wpf.metadata().is_ok_and(|m| m.len() == 132096)
+        && verify_download(&wpf, WPF_HASH).is_ok()
+    {
+        return Some(WPF_MODULE);
+    }
+    (ordinary(rust)
+        && rust
+            .metadata()
+            .is_ok_and(|m| m.len() == MODULE.len() as u64)
+        && fs::read(rust).is_ok_and(|d| d == MODULE))
+    .then_some(RUST_MODULE)
+}
+pub fn installed_module() -> Option<&'static str> {
+    resolve_module(&destination().ok()?)
 }
 pub fn module_ready() -> bool {
-    destination().is_ok_and(|p| {
-        ordinary(&p)
-            && p.metadata().is_ok_and(|m| m.len() == MODULE.len() as u64)
-            && fs::read(p).is_ok_and(|d| d == MODULE)
-    })
+    installed_module().is_some()
 }
 pub fn install_module() -> io::Result<()> {
     let path = destination()?;
@@ -288,7 +307,7 @@ pub fn enable_module(opts: Options) -> Result<(), String> {
         return Ok(());
     }
     if destination().map_err(|e| e.to_string())?.exists() {
-        return Err(opts.t("В VSTPlugins уже есть другой SacredMaster4.dll. Проверьте файл и переместите его перед повторной установкой.").into());
+        return Err(opts.t("В VSTPlugins уже есть другой SacredMaster4.dll. Проверьте файл и переместите его перед повторной установкой.").replace(WPF_MODULE, RUST_MODULE));
     }
     std::env::current_exe()
         .and_then(|exe| run_elevated(&exe, INSTALL_MODULE))
@@ -369,6 +388,19 @@ fn verify_download(file: &Path, expected: &str) -> io::Result<fs::File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rust_effect_never_replaces_or_accepts_a_foreign_dll() {
+        let dir = tempfile::tempdir().unwrap();
+        let wpf = dir.path().join(WPF_MODULE);
+        let rust = dir.path().join(RUST_MODULE);
+        fs::write(&wpf, vec![0; 132096]).unwrap();
+        fs::write(&rust, vec![0; MODULE.len()]).unwrap();
+        assert_eq!(resolve_module(&rust), None);
+        fs::write(&rust, MODULE).unwrap();
+        assert_eq!(resolve_module(&rust), Some(RUST_MODULE));
+        assert_eq!(fs::read(&wpf).unwrap(), vec![0; 132096]);
+    }
+
     #[test]
     fn uninstall_apo_only_accepts_registered_standard_executable() {
         let temp = tempfile::tempdir().unwrap();

@@ -1,20 +1,40 @@
 //! Sacred Equalizer's on-disk ASCII profile. The controls comment alone does
 //! not establish ownership: every line must match our renderer.
-use crate::mix::{KNOTS, Mix};
+use crate::{
+    mix::{KNOTS, Mix},
+    platform::{RUST_MODULE, WPF_MODULE},
+};
 use std::fmt::Write;
 
 const HEADER: &str = "# Sacred Equalizer: managed profile\r\n# Sacred Equalizer\r\n";
 const STATE: &str = "# Controls: ";
 const DRIVE: &str = "# Sacred Master ";
+const HOLD: &str = "# Held attenuation: ";
 const FILTERS: &str = "Device: all\r\nStage: post-mix\r\nChannel: all\r\n";
 const UNKNOWN: &str = "Файл SacredEqualizer.txt изменён или принадлежит другой программе. Автоматическая запись отключена.";
 
 pub(super) fn encode(mix: Mix) -> Result<Vec<u8>, String> {
-    if !matches!(mix.drive_version, 0 | 4) {
-        return Err("Поддерживается только SacredMaster4.dll.".into());
+    if !matches!(mix.drive_version, 0 | 4) || !(0..=37).contains(&mix.held_db) || mix.master != 0 {
+        return Err(UNKNOWN.into());
     }
     Mix::decode(&mix.encode())?;
     Ok(render(mix, mix.system_preamp(), true, false).into_bytes())
+}
+
+// Only the library field differs. Never accept a path or arbitrary file name
+// from a preset, configuration file, or command line.
+pub(super) fn active(mix: Mix, dll: &str) -> Result<Vec<u8>, String> {
+    if !mix.uses_system_effect()
+        || mix.drive_version != 4
+        || !matches!(dll, WPF_MODULE | RUST_MODULE)
+        || !(0..=37).contains(&mix.held_db)
+    {
+        return Err(UNKNOWN.into());
+    }
+    Mix::decode(&mix.encode())?;
+    Ok(render(mix, mix.system_preamp(), true, false)
+        .replacen(WPF_MODULE, dll, 1)
+        .into_bytes())
 }
 
 // The historical formats below are accepted for identification only.
@@ -24,6 +44,9 @@ fn render(m: Mix, preamp: i32, controls: bool, old_zero: bool) -> String {
         write!(text, "{DRIVE}{}\r\n", m.drive_version).unwrap();
     }
     if m.enabled {
+        if m.held_db > 0 {
+            write!(text, "{HOLD}{} dB\r\n", m.held_db).unwrap();
+        }
         write!(text, "{FILTERS}Preamp: {preamp} dB\r\n").unwrap();
         if m.bass != 0 || m.bands != [0; 10] {
             text.push_str("GraphicEQ: ");
@@ -65,6 +88,16 @@ pub(super) fn decode(data: &[u8]) -> Result<Mix, String> {
         return v1(text, body).ok_or_else(|| UNKNOWN.into());
     };
     let mut mix = Mix::decode(state)?;
+    if let Some(value) = body.lines().find_map(|l| l.strip_prefix(HOLD)) {
+        mix.held_db = value
+            .strip_suffix(" dB")
+            .ok_or(UNKNOWN)?
+            .parse()
+            .map_err(|_| UNKNOWN)?;
+        if !mix.enabled || !(1..=37).contains(&mix.held_db) {
+            return Err(UNKNOWN.into());
+        }
+    }
     if let Some(version) = body
         .lines()
         .next()
@@ -83,8 +116,12 @@ pub(super) fn decode(data: &[u8]) -> Result<Mix, String> {
             && mix.enabled
             && mix.master == 0
             && text == render(mix, preamp, true, true);
-        let uncapped = mix.drive_version == 0 && text == render(mix, mix.preamp(), true, false);
-        if current || old_zero || uncapped {
+        let uncapped = mix.held_db == 0
+            && mix.drive_version == 0
+            && text == render(mix, mix.preamp(), true, false);
+        let rust =
+            mix.drive_version == 4 && mix.uses_system_effect() && data == active(mix, RUST_MODULE)?;
+        if current || old_zero || uncapped || rust {
             // Preserve the stored level for the caller's reset prompt. Only
             // the decoder may recognize an older module; never re-arm it.
             if !matches!(mix.drive_version, 0 | 4) {

@@ -9,6 +9,7 @@ mod limiter;
 mod media;
 mod meter;
 mod mix;
+mod output;
 mod platform;
 mod player;
 mod routing;

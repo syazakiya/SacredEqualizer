@@ -6,7 +6,7 @@ fn main() {
     }
     // Compile the dependency-free x64 plugin separately, then embed the exact
     // bytes in the executable. No second Cargo invocation / nested target lock.
-    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("SacredMaster4.dll");
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("SacredMaster4Rust.dll");
     let target = env::var("TARGET").unwrap();
     assert_eq!(
         target, "x86_64-pc-windows-msvc",

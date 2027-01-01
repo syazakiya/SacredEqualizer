@@ -108,6 +108,25 @@ fn endpoints() -> WinResult<Vec<IMMDevice>> {
     }
 }
 
+/// The system default can differ from a particular app's preferred endpoint.
+/// No session, audio client or capture stream is created for this query.
+pub fn default_render() -> WinResult<(String, String)> {
+    let _com = Apartment::init()?;
+    unsafe {
+        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let device = devices.GetDefaultAudioEndpoint(eRender, eMultimedia)?;
+        let raw = device.GetId()?;
+        let id = raw.to_string();
+        CoTaskMemFree(Some(raw.0.cast()));
+        let name = device
+            .OpenPropertyStore(STGM_READ)
+            .and_then(|store| store.GetValue(&FRIENDLY_NAME))
+            .map(|value| value.to_string())
+            .unwrap_or_default();
+        Ok((id?, name))
+    }
+}
+
 pub fn sessions() -> WinResult<Vec<AudioApp>> {
     let _com = Apartment::init()?;
     let mut apps = Vec::new();

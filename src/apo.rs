@@ -1,6 +1,6 @@
 //! Equalizer APO config integration. Discovery is read-only; only an explicit
-//! connect or disconnect changes config.txt. The caller verifies the installed
-//! Sacred Master 4 DLL before every apply that uses the effect.
+//! connect or disconnect changes config.txt. An active effect must have a
+//! verified payload before its exact library name may enter the profile.
 use crate::mix::Mix;
 use std::{
     ffi::OsString,
@@ -19,6 +19,7 @@ mod profile;
 mod tests;
 
 use config::Config;
+pub const BUSY: &str = files::BUSY;
 
 const CONFIG: &str = "config.txt";
 const PROFILE: &str = "SacredEqualizer.txt";
@@ -135,6 +136,10 @@ impl Apo {
         self.current
     }
 
+    pub fn unchanged(&self, other: &Self) -> bool {
+        self.dir == other.dir && self.profile == other.profile && self.config == other.config
+    }
+
     /// Old releases could load the VST even at zero or leave an uncapped
     /// preamp. Compare the live processing against the proposed zero state.
     pub fn needs_reset(&self) -> bool {
@@ -150,17 +155,53 @@ impl Apo {
     }
 
     pub fn apply(&mut self, mix: Mix) -> Result<(), String> {
+        self.apply_with(mix, crate::platform::installed_module)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_test_module(&mut self, mix: Mix) -> Result<(), String> {
+        self.apply_with(mix, || Some(crate::platform::RUST_MODULE))
+    }
+
+    fn apply_with(
+        &mut self,
+        mut mix: Mix,
+        resolve: impl Fn() -> Option<&'static str>,
+    ) -> Result<(), String> {
         let _writer = WRITER.lock().unwrap_or_else(|e| e.into_inner());
         if !self.linked {
             return Err("Профиль не подключён".into());
         }
-        let profile = profile::encode(mix)?;
+        if !mix.enabled {
+            mix.master = 0;
+            mix.held_db = 0;
+        }
+        let profile = if mix.uses_system_effect() {
+            let dll = resolve().ok_or(
+                "Модуль Sacred Master недоступен. Подключите его заново или отключите усилитель.",
+            )?;
+            profile::active(mix, dll)?
+        } else {
+            profile::encode(mix)?
+        };
+        let renotify = !mix.enabled || (self.needs_reset() && mix.master == 0);
+        let mode = if renotify {
+            files::Retry::Bypass
+        } else {
+            files::Retry::Interactive
+        };
         let dir = files::directory(&self.dir)?;
-        let _config = files::verify(&dir.join(CONFIG), Some(&self.config), false)?;
+        let _config = files::verify_with(&dir.join(CONFIG), Some(&self.config), false, mode)?;
         let target = dir.join(PROFILE);
-        files::write(&target, Some(&self.profile), &profile)?;
+        files::write_with(&target, Some(&self.profile), &profile, mode)?;
         self.profile = profile;
         self.current = mix;
+        if renotify {
+            // The host can coalesce a change while fading between two profiles.
+            // Only re-announce our verified, zero-gain or disabled profile.
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            files::notify(&target, &self.profile)?;
+        }
         Ok(())
     }
 

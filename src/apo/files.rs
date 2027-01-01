@@ -16,16 +16,39 @@ use std::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ, GetFileInformationByHandle,
-    MOVEFILE_WRITE_THROUGH, MoveFileExW, ReplaceFileW,
+    FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_WRITE_ATTRIBUTES,
+    GetFileInformationByHandle, MOVEFILE_WRITE_THROUGH, MoveFileExW, ReplaceFileW,
 };
 
-fn retry<T>(path: &Path, mut action: impl FnMut() -> io::Result<T>) -> Result<T, String> {
+#[derive(Clone, Copy)]
+pub(super) enum Retry {
+    Normal,
+    // Do not keep an active edit in a sleep loop while the user is pressing
+    // power. The UI can retry its latest request on a subsequent frame.
+    Interactive,
+    Bypass,
+}
+
+pub(super) const BUSY: &str = "Профиль APO занят. Повторите попытку.";
+
+fn retry<T>(
+    path: &Path,
+    mode: Retry,
+    mut action: impl FnMut() -> io::Result<T>,
+) -> Result<T, String> {
+    let attempts = match mode {
+        Retry::Interactive => 0,
+        Retry::Normal => 5,
+        Retry::Bypass => 10,
+    };
     for attempt in 0.. {
         match action() {
             Ok(value) => return Ok(value),
-            Err(e) if attempt < 5 && matches!(e.raw_os_error(), Some(32 | 33)) => {
-                thread::sleep(Duration::from_millis(10 << attempt));
+            Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) => {
+                if attempt >= attempts {
+                    return Err(BUSY.into());
+                }
+                thread::sleep(Duration::from_millis((10 << attempt).min(300)));
             }
             Err(e) => return Err(format!("{}: {e}", path.display())),
         }
@@ -45,6 +68,10 @@ pub(super) fn directory(dir: &Path) -> Result<PathBuf, String> {
 }
 
 fn open(path: &Path, replacing: bool) -> io::Result<Option<(File, Vec<u8>)>> {
+    open_checked(path, replacing, false)
+}
+
+fn open_checked(path: &Path, replacing: bool, notify: bool) -> io::Result<Option<(File, Vec<u8>)>> {
     let mut options = OpenOptions::new();
     options
         .read(true)
@@ -54,6 +81,8 @@ fn open(path: &Path, replacing: bool) -> io::Result<Option<(File, Vec<u8>)>> {
         options
             .access_mode(FILE_GENERIC_READ | DELETE)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
+    } else if notify {
+        options.access_mode(FILE_GENERIC_READ | FILE_WRITE_ATTRIBUTES);
     }
     let mut file = match options.open(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -87,8 +116,21 @@ fn open(path: &Path, replacing: bool) -> io::Result<Option<(File, Vec<u8>)>> {
     Ok(Some((file, bytes)))
 }
 
+pub(super) fn notify(path: &Path, expected: &[u8]) -> Result<(), String> {
+    retry(path, Retry::Bypass, || {
+        match open_checked(path, false, true)? {
+            Some((file, bytes)) if bytes == expected => file.set_modified(SystemTime::now()),
+            _ => Err(io::Error::other(
+                "Файл изменился. Проверьте подключение заново.",
+            )),
+        }
+    })
+}
+
 pub(super) fn read(path: &Path) -> Result<Option<Vec<u8>>, String> {
-    retry(path, || Ok(open(path, false)?.map(|(_, bytes)| bytes)))
+    retry(path, Retry::Normal, || {
+        Ok(open(path, false)?.map(|(_, bytes)| bytes))
+    })
 }
 
 pub(super) fn verify(
@@ -96,7 +138,16 @@ pub(super) fn verify(
     expected: Option<&[u8]>,
     replacing: bool,
 ) -> Result<Option<File>, String> {
-    retry(path, || match (open(path, replacing)?, expected) {
+    verify_with(path, expected, replacing, Retry::Normal)
+}
+
+pub(super) fn verify_with(
+    path: &Path,
+    expected: Option<&[u8]>,
+    replacing: bool,
+    mode: Retry,
+) -> Result<Option<File>, String> {
+    retry(path, mode, || match (open(path, replacing)?, expected) {
         (Some((file, bytes)), Some(expected)) if bytes == expected => Ok(Some(file)),
         (None, None) => Ok(None),
         _ => Err(io::Error::other(
@@ -150,9 +201,18 @@ fn wide(path: &Path) -> Vec<u16> {
 }
 
 pub(super) fn write(path: &Path, expected: Option<&[u8]>, data: &[u8]) -> Result<(), String> {
+    write_with(path, expected, data, Retry::Normal)
+}
+
+pub(super) fn write_with(
+    path: &Path,
+    expected: Option<&[u8]>,
+    data: &[u8],
+    mode: Retry,
+) -> Result<(), String> {
     // Even creating a temporary file can notify APO. Check for stale edits
     // before staging, then check again right before publishing.
-    verify(path, expected, false)?;
+    verify_with(path, expected, false, mode)?;
     if expected == Some(data) {
         return Ok(());
     }
@@ -176,9 +236,13 @@ pub(super) fn write(path: &Path, expected: Option<&[u8]>, data: &[u8]) -> Result
     };
     let src = wide(&staged.0);
     let dst = wide(path);
+    // ReplaceFileW with a null backup creates a ~RF*.TMP inside the watched
+    // directory. Put its backup beside the staged file, as in WPF 2.1.11.
+    let backup = (staged.0.parent() != path.parent()).then(|| staged.0.with_extension("rollback"));
+    let backup_name = backup.as_deref().map(wide);
     // Each attempt re-reads the expected old file. On first creation the move
     // must fail if another writer won the race. ReplaceFile preserves the ACL.
-    retry(path, || {
+    retry(path, mode, || {
         let existing = open(path, true)?;
         if existing.as_ref().map(|(_, bytes)| bytes.as_slice()) != expected {
             return Err(io::Error::other(
@@ -200,7 +264,14 @@ pub(super) fn write(path: &Path, expected: Option<&[u8]>, data: &[u8]) -> Result
         // SAFETY: both paths are NUL-terminated UTF-16 and remain live for the call.
         let ok = unsafe {
             if existing.is_some() {
-                ReplaceFileW(dst.as_ptr(), src.as_ptr(), null(), 0, null(), null())
+                ReplaceFileW(
+                    dst.as_ptr(),
+                    src.as_ptr(),
+                    backup_name.as_ref().map_or(null(), |p| p.as_ptr()),
+                    0,
+                    null(),
+                    null(),
+                )
             } else {
                 MoveFileExW(src.as_ptr(), dst.as_ptr(), MOVEFILE_WRITE_THROUGH)
             }
@@ -212,5 +283,8 @@ pub(super) fn write(path: &Path, expected: Option<&[u8]>, data: &[u8]) -> Result
         }
     })?;
     staged.0.clear();
+    if let Some(backup) = backup {
+        let _ = fs::remove_file(backup);
+    }
     Ok(())
 }
