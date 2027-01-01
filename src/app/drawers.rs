@@ -292,8 +292,13 @@ impl Studio {
             TILE,
             o.accent(),
         ) {
-            self.installed = apo::config_dir().is_some();
             self.drawer = Some(Page::Windows);
+            // Only a live instance should adopt the machine's APO profile.
+            if self.media.is_some()
+                && let Err(e) = self.detect()
+            {
+                self.error(e);
+            }
         }
         if button(
             ui,
@@ -418,7 +423,13 @@ impl Studio {
                 MUTED,
             );
         }
-        let y = if cable { 226. } else { 392. };
+        let y = if cable {
+            226.
+        } else if linked {
+            431.
+        } else {
+            392.
+        };
         label(ui, x, y, o.t("Для одного приложения"), 15., LIGHT, true);
         let app_hint = if self.uncertain_apo {
             "Проверьте профиль APO"
@@ -562,6 +573,17 @@ impl Studio {
                 "Отключить профиль",
                 Task::Disconnect,
             );
+        }
+        if self.installed
+            && button(
+                ui,
+                rect(x, if linked { 371. } else { 337. }, 322., 32.),
+                o.t("Удалить Equalizer APO"),
+                CLEAR,
+                Color32::from_rgb(255, 156, 156),
+            )
+        {
+            self.ask_uninstall();
         }
         Ok(())
     }

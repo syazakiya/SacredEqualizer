@@ -1,5 +1,5 @@
-//! The GUI runs asInvoker. Only the verified installer and fixed-path plugin
-//! copy request elevation. Never accept a plugin payload or path on the CLI.
+//! The GUI runs asInvoker. Elevation is limited to the verified installer,
+//! registered APO uninstaller and fixed-path plugin copy.
 use crate::settings::Options;
 use sha2::{Digest, Sha256};
 use std::{
@@ -23,7 +23,10 @@ use windows_sys::{
     },
     core::{GUID, w},
 };
-use winreg::{RegKey, enums::HKEY_LOCAL_MACHINE};
+use winreg::{
+    RegKey,
+    enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY},
+};
 
 const MODULE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/SacredMaster4.dll"));
 pub const INSTALL_MODULE: &str = "--install-master-module";
@@ -177,6 +180,67 @@ fn install_root() -> io::Result<PathBuf> {
     let dir: OsString = key.get_value("InstallPath")?;
     Ok(PathBuf::from(dir))
 }
+fn apo_uninstall_entry() -> Option<RegKey> {
+    let machine = RegKey::predef(HKEY_LOCAL_MACHINE);
+    [KEY_WOW64_64KEY, KEY_WOW64_32KEY]
+        .into_iter()
+        .find_map(|view| {
+            let key = machine
+                .open_subkey_with_flags(
+                    r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\EqualizerAPO",
+                    KEY_READ | view,
+                )
+                .ok()?;
+            let name: String = key.get_value("DisplayName").ok()?;
+            name.eq_ignore_ascii_case("Equalizer APO").then_some(key)
+        })
+}
+
+pub fn apo_registered() -> bool {
+    apo_uninstall_entry().is_some()
+}
+
+// Only elevate a fixed path in Program Files. The registry value is a check,
+// never a command to execute. Other installation layouts go through Windows.
+fn checked_uninstaller(program_files: &Path, installed: &Path, command: &str) -> Option<PathBuf> {
+    let root = program_files.join("EqualizerAPO");
+    let exe = root.join("Uninstall.exe");
+    let dll = root.join("EqualizerAPO.dll");
+    let command = command.trim();
+    let path = command
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .unwrap_or(command);
+    (installed == root
+        && path.eq_ignore_ascii_case(exe.to_str()?)
+        && ordinary(&root)
+        && ordinary(&exe)
+        && exe.is_file()
+        && ordinary(&dll)
+        && dll.is_file())
+    .then_some(exe)
+}
+
+fn apo_uninstaller() -> Option<PathBuf> {
+    let command: String = apo_uninstall_entry()?.get_value("UninstallString").ok()?;
+    checked_uninstaller(
+        &known(&FOLDERID_ProgramFiles).ok()?,
+        &install_root().ok()?,
+        &command,
+    )
+}
+
+pub fn uninstall_apo() -> Result<(), String> {
+    let Some(exe) = apo_uninstaller() else {
+        return open("ms-settings:appsfeatures");
+    };
+    match run_elevated(&exe, "") {
+        Ok(()) => Ok(()),
+        Err(e) if e.raw_os_error() == Some(ERROR_CANCELLED as i32) => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 pub fn device_selector() -> Result<(), String> {
     let root = install_root().map_err(|e| e.to_string())?;
     ["DeviceSelector.exe", "Configurator.exe"]
@@ -305,6 +369,30 @@ fn verify_download(file: &Path, expected: &str) -> io::Result<fs::File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn uninstall_apo_only_accepts_registered_standard_executable() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("Program Files");
+        let root = base.join("EqualizerAPO");
+        fs::create_dir_all(&root).unwrap();
+        let exe = root.join("Uninstall.exe");
+        let quoted = format!("\"{}\"", exe.display());
+        assert!(checked_uninstaller(&base, &root, &quoted).is_none());
+        fs::write(&exe, []).unwrap();
+        assert!(checked_uninstaller(&base, &root, &quoted).is_none());
+        fs::write(root.join("EqualizerAPO.dll"), []).unwrap();
+        assert_eq!(
+            checked_uninstaller(&base, &root, &quoted).as_ref(),
+            Some(&exe)
+        );
+        assert_eq!(
+            checked_uninstaller(&base, &root, exe.to_str().unwrap()).as_ref(),
+            Some(&exe)
+        );
+        assert!(checked_uninstaller(&base, &root, &format!("{quoted} /S")).is_none());
+        assert!(checked_uninstaller(&base, &root, "Uninstall.exe").is_none());
+        assert!(checked_uninstaller(&base, temp.path(), &quoted).is_none());
+    }
     #[test]
     fn truncated_driver_archive_is_rejected() {
         let d = tempfile::tempdir().unwrap();

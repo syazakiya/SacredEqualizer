@@ -261,6 +261,97 @@ fn main_windows_action_selects_setup_or_profile_before_optional_routing() {
 }
 
 #[test]
+fn uninstall_apo_requires_confirmation_and_cancel_preserves_the_profile() {
+    let mut h = Harness::new();
+    h.app.drawer = Some(Page::Windows);
+    h.frame(vec![]);
+    h.click(890., 353.);
+    assert!(h.app.dialog.is_none());
+
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("config.txt");
+    let profile = temp.path().join("SacredEqualizer.txt");
+    std::fs::write(&config, b"Include: another.txt\r\n").unwrap();
+    h.app.installed = true;
+    h.app.settings.opts.warnings = false;
+    h.app.apo = Some(Apo::connect(temp.path(), h.app.settings.mix).unwrap());
+    let before = (
+        std::fs::read(&config).unwrap(),
+        std::fs::read(&profile).unwrap(),
+    );
+    h.frame(vec![]);
+    h.click(890., 386.);
+    let prompt = h.app.dialog.as_ref().expect("uninstall must ask first");
+    assert_eq!(prompt.title, "Uninstall Equalizer APO?");
+    assert!(matches!(prompt.task, Some(Task::UninstallApo)));
+    assert!(h.app.job.is_none());
+    h.click(390., 390.);
+    assert!(h.app.dialog.is_none());
+    assert!(h.app.job.is_none());
+    assert_eq!(h.app.apo.as_ref().unwrap().current(), h.app.settings.mix);
+    assert_eq!(
+        before,
+        (
+            std::fs::read(&config).unwrap(),
+            std::fs::read(&profile).unwrap()
+        )
+    );
+}
+
+#[test]
+fn uninstall_apo_is_available_without_a_linked_or_readable_profile() {
+    let mut h = Harness::new();
+    h.app.drawer = Some(Page::Windows);
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("config.txt"), b"# no profile").unwrap();
+    for dir in [Some(temp.path().to_owned()), None] {
+        h.app.refresh_profile(dir, true).unwrap();
+        h.frame(vec![]);
+        h.click(890., 353.);
+        assert!(matches!(
+            h.app.dialog.take().unwrap().task,
+            Some(Task::UninstallApo)
+        ));
+        assert!(h.app.job.is_none());
+    }
+}
+
+#[test]
+fn uninstall_apo_drops_queued_writes_and_never_transfers_system_gain() {
+    let mut h = Harness::new();
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    std::fs::write(dir.join("config.txt"), b"# user filters").unwrap();
+    h.app.apo = Some(Apo::connect(dir, h.app.settings.mix).unwrap());
+    h.app.installed = true;
+    let target = Mix {
+        bass: 12,
+        master: 18,
+        drive_version: 4,
+        ..h.app.settings.mix
+    };
+    h.app.commit(target).unwrap();
+    assert!(h.app.apply_at.is_some());
+    // Simulate discovery after removal, even if the wizard left files behind.
+    let path = dir.join("SacredEqualizer.txt");
+    let before = std::fs::read(&path).unwrap();
+    h.app.refresh_profile(None, false).unwrap();
+    assert!(!h.app.installed && !h.app.uncertain_apo);
+    assert!(h.app.apo.is_none() && h.app.apply_at.is_none());
+    assert_eq!(
+        h.app.settings.mix,
+        Mix {
+            enabled: false,
+            master: 0,
+            drive_version: 0,
+            ..target
+        }
+    );
+    h.app.bypass_on_exit().unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), before);
+}
+
+#[test]
 fn manual_cable_exit_requires_confirmation() {
     let mut h = Harness::new();
     h.app.request_stop(true);

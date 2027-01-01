@@ -37,6 +37,7 @@ enum Page {
 }
 enum Job {
     Apo,
+    UninstallApo,
     CableDownload,
     Master,
 }
@@ -44,6 +45,7 @@ enum Task {
     Edit(Mix),
     ResetMaster(Mix),
     Install,
+    UninstallApo,
     DownloadCable,
     Connect,
     Disconnect,
@@ -75,6 +77,8 @@ struct Cover {
 pub struct Preview {
     path: PathBuf,
     page: Option<Page>,
+    installed: bool,
+    uninstall_prompt: bool,
     started: Instant,
     requested: bool,
 }
@@ -83,10 +87,11 @@ impl Preview {
         if args.len() < 2 || args[0] != "--preview" {
             return None;
         }
-        let page = match args.get(2).and_then(|s| s.to_str()) {
+        let mode = args.get(2).and_then(|s| s.to_str());
+        let page = match mode {
             Some("settings") => Some(Page::Settings),
             Some("presets") => Some(Page::Presets),
-            Some("windows") => Some(Page::Windows),
+            Some("windows" | "windows-installed" | "uninstall") => Some(Page::Windows),
             Some("about") => Some(Page::About),
             Some("cable") => Some(Page::Cable),
             _ => None,
@@ -94,6 +99,8 @@ impl Preview {
         Some(Self {
             path: args[1].clone().into(),
             page,
+            installed: matches!(mode, Some("windows-installed" | "uninstall")),
+            uninstall_prompt: mode == Some("uninstall"),
             started: Instant::now(),
             requested: false,
         })
@@ -186,13 +193,13 @@ impl Studio {
         setup(ctx, settings.opts.reduce_motion);
         let mut s = Self {
             settings,
+            installed: preview.as_ref().is_some_and(|p| p.installed),
             preview,
             controls: Controls::default(),
             player: Player::new(),
             media: live.then(Media::new),
             meter: live.then(Meter::new),
             apo: None,
-            installed: false,
             uncertain_apo: false,
             cable: None,
             route: None,
@@ -230,24 +237,42 @@ impl Studio {
         if live && let Err(e) = s.detect() {
             s.error(e);
         }
+        if s.preview.as_ref().is_some_and(|p| p.uninstall_prompt) {
+            s.ask_uninstall();
+        }
         s.sync_audio();
         s
     }
     fn detect(&mut self) -> Result<(), String> {
         let dir = apo::config_dir();
-        self.installed = dir.is_some();
+        let installed = dir.is_some() || platform::apo_registered();
+        self.refresh_profile(dir, installed)
+    }
+    fn refresh_profile(&mut self, dir: Option<PathBuf>, installed: bool) -> Result<(), String> {
+        self.installed = installed;
         if self.cable.is_some() {
             return Ok(());
         }
+        // An uninstaller can remove config.txt while a dial edit is queued.
+        // Discard the queued write before touching the old profile.
+        let Some(dir) = dir else {
+            self.uncertain_apo = installed;
+            if self.apo.is_some() {
+                self.leave_system_eq();
+            } else {
+                self.sync_audio();
+            }
+            return Ok(());
+        };
         self.flush()?;
         // Do not replace the requested dial position with an intermediate APO step.
         if self.apply_at.is_some() {
             return Ok(());
         }
-        let profile = match dir.map(|p| Apo::detect(&p)).transpose() {
+        let profile = match Apo::detect(&dir) {
             Ok(profile) => {
                 self.uncertain_apo = false;
-                profile.flatten()
+                profile
             }
             Err(e) => {
                 self.uncertain_apo = true;
@@ -276,14 +301,24 @@ impl Studio {
                 self.ask("Сброс системного усилителя",self.settings.opts.t("Поставьте музыку на паузу и убавьте громкость. Убрать усилитель из старого профиля и сохранить EQ? При отмене обработка отключится и плеер закроется.").into(),"Сбросить до 0 дБ",Task::ResetMaster(m));
             }
         } else if self.apo.is_some() {
-            self.settings.mix = Mix {
-                enabled: false,
-                ..Mix::default()
-            };
+            self.leave_system_eq();
+            return Ok(());
         }
         self.apo = profile;
         self.sync_audio();
         Ok(())
+    }
+    fn leave_system_eq(&mut self) {
+        self.apply_at = None;
+        self.apo = None;
+        self.settings.mix = Mix {
+            enabled: false,
+            master: 0,
+            drive_version: 0,
+            ..self.settings.mix
+        };
+        self.sync_audio();
+        self.dirty();
     }
     fn sync_audio(&mut self) {
         let m = self.settings.mix;
@@ -416,6 +451,16 @@ impl Studio {
             allow: false,
         });
     }
+    fn ask_uninstall(&mut self) {
+        let o = self.settings.opts;
+        self.ask(
+            "Удалить Equalizer APO?",
+            format!("{}\n\n{}", o.t("Убавьте громкость и поставьте музыку на паузу."),
+                o.t("Удаление отключит все фильтры APO для всех приложений. Откроется мастер удаления или список приложений Windows. Может потребоваться перезагрузка.")),
+            "Продолжить удаление",
+            Task::UninstallApo,
+        );
+    }
     fn toggle_master(&mut self) {
         if self.apo.is_none() {
             return;
@@ -462,16 +507,11 @@ impl Studio {
                 if let Some(profile) = &mut self.apo {
                     profile.disconnect()?;
                 }
-                self.apply_at = None;
-                self.apo = None;
-                self.settings.mix = Mix {
-                    enabled: false,
-                    master: 0,
-                    drive_version: 0,
-                    ..self.settings.mix
-                };
-                self.sync_audio();
-                self.dirty();
+                self.leave_system_eq();
+            }
+            Task::UninstallApo if self.installed && self.job.is_none() && self.cable.is_none() => {
+                // Leave the profile linked if the user cancels UAC or the wizard.
+                self.job = Some((Job::UninstallApo, thread::spawn(platform::uninstall_apo)));
             }
             Task::Install => {
                 self.job = Some((
@@ -592,28 +632,42 @@ impl Studio {
                     Some(Page::Cable) if self.apo.is_none() && !self.uncertain_apo => {
                         self.scan_devices()?
                     }
-                    Some(Page::Windows) if self.apo.is_none() => self.detect()?,
+                    // NSIS can hand off to a second process. Recheck on return
+                    // from that wizard or from Windows Apps settings as well.
+                    Some(Page::Windows) => self.detect()?,
                     _ => {}
                 }
             }
         }
         if self.job.as_ref().is_some_and(|(_, j)| j.is_finished()) {
             let (kind, job) = self.job.take().unwrap();
-            job.join().map_err(|_| "Setup")??;
+            let result = job.join().map_err(|_| "Setup")?;
             match kind {
-                Job::Apo => self.detect()?,
+                Job::UninstallApo => {
+                    self.detect()?;
+                    result?;
+                }
+                Job::Apo => {
+                    result?;
+                    self.detect()?;
+                }
                 Job::CableDownload => {
+                    result?;
                     let o = self.settings.opts;
                     self.dialog=Some(Dialog {title:"VB-CABLE · SHA-256 OK".into(),body:o.t("Распакуйте ZIP. Запустите VBCABLE_Setup_x64.exe от администратора, нажмите Install Driver и перезагрузите ПК.").into(),ok:o.t("Понятно").into(),task:None,allow:false});
                 }
-                Job::Master => self.commit(Mix {
-                    drive_version: 4,
-                    master: 0,
-                    ..self.settings.mix
-                })?,
+                Job::Master => {
+                    result?;
+                    self.commit(Mix {
+                        drive_version: 4,
+                        master: 0,
+                        ..self.settings.mix
+                    })?;
+                }
             }
         }
         if self.apply_at.is_some_and(|t| now >= t)
+            && !matches!(self.job, Some((Job::UninstallApo, _)))
             && !matches!(
                 self.dialog.as_ref().and_then(|d| d.task.as_ref()),
                 Some(Task::RetryExit)
