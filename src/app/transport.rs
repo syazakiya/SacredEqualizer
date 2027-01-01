@@ -3,6 +3,27 @@ use super::*;
 const FORMATS: &[&str] = &[
     "mp3", "wav", "flac", "m4a", "aac", "aif", "aiff", "ogg", "mp4", "wma",
 ];
+fn take_press(input: &mut InputState, modifiers: Modifiers, key: Key) -> bool {
+    let mut pressed = false;
+    input.events.retain(|event| {
+        if let Event::Key {
+            key: k,
+            modifiers: mods,
+            pressed: true,
+            repeat,
+            ..
+        } = event
+            && *k == key
+            && mods.matches_exact(modifiers)
+        {
+            // Consume repeats too, so holding Space cannot activate a focused button.
+            pressed |= !repeat;
+            return false;
+        }
+        true
+    });
+    pressed
+}
 fn stamp(s: f64) -> String {
     let sec = s as u64;
     format!("{}:{:02}", sec / 60, sec % 60)
@@ -70,10 +91,10 @@ impl Studio {
         self.pick()
     }
     pub(super) fn shortcuts(&mut self, ctx: &Context) -> Result<(), String> {
-        if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::O)) {
+        if ctx.input_mut(|i| take_press(i, Modifiers::CTRL, Key::O)) {
             return self.pick();
         }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space)) {
+        if ctx.input_mut(|i| take_press(i, Modifiers::NONE, Key::Space)) {
             return self.play(0);
         }
         let files = ctx.input(|i| i.raw.dropped_files.clone());
@@ -317,5 +338,53 @@ impl Studio {
             self.pick()?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transport_shortcuts_fire_once_per_press_with_exact_modifiers() {
+        let ctx = Context::default();
+        for (key, required) in [(Key::Space, Modifiers::NONE), (Key::O, Modifiers::CTRL)] {
+            // On Windows egui reports both Ctrl and the platform command modifier.
+            let mods = if key == Key::O {
+                Modifiers::CTRL | Modifiers::COMMAND
+            } else {
+                required
+            };
+            let frame = |modifiers, pressed, expected| {
+                let input = RawInput {
+                    events: vec![Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers,
+                    }],
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    ctx.input_mut(|i| {
+                        assert_eq!(take_press(i, required, key), expected);
+                        assert_eq!(
+                            i.key_pressed(key),
+                            pressed && !modifiers.matches_exact(required)
+                        );
+                    })
+                });
+            };
+            frame(mods, true, true);
+            frame(mods, true, false);
+            frame(mods, false, false);
+            frame(mods, true, true);
+            frame(mods, false, false);
+            for extra in [Modifiers::SHIFT, Modifiers::ALT] {
+                frame(mods | extra, true, false);
+                frame(mods | extra, false, false);
+            }
+        }
     }
 }

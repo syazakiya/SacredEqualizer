@@ -124,6 +124,8 @@ impl Settings {
         if !mix.enabled || !(0..=6).contains(&mix.master) {
             mix.master = 0;
         }
+        // Older snapshots only stored the favorite's curve (field 7).
+        mix.legacy_bass = at(8) == "shelf";
         if let Some(f) = &mut favorite {
             f.master = f.master.max(0);
             f.legacy_bass = at(7) == "shelf";
@@ -174,10 +176,10 @@ impl Settings {
             4 => "system4",
             _ => "local",
         };
-        let curve = if f.legacy_bass { "shelf" } else { "punch" };
+        let curve = |mix: Mix| if mix.legacy_bass { "shelf" } else { "punch" };
         let o = self.opts;
         format!(
-            "{}\r\n{}\r\n{},{},{},{},{},{},{drive},{curve}\r\n{mode}",
+            "{}\r\n{}\r\n{},{},{},{},{},{},{drive},{},{}\r\n{mode}",
             m.encode(),
             self.favorite.map(|s| s.encode()).unwrap_or_default(),
             o.theme,
@@ -185,7 +187,9 @@ impl Settings {
             (o.visual != 2) as u8,
             (o.visual == 1) as u8,
             o.warnings as u8,
-            CODES[o.language]
+            CODES[o.language],
+            curve(f),
+            curve(m)
         )
     }
     pub fn save(&self, linked: bool) -> io::Result<()> {
@@ -205,6 +209,30 @@ mod tests {
     fn languages() {
         assert!(STRINGS.values().all(|r| r.len() == LANGS.len()));
         assert_eq!(Options::default().t("Пресеты"), "Presets");
+    }
+    #[test]
+    fn current_and_favorite_bass_curves_restore_independently() {
+        let mut s = Settings::default();
+        let punch = s.mix;
+        let shelf = Mix {
+            legacy_bass: true,
+            ..punch
+        };
+        s.mix = s.mix.recall(shelf);
+        for favorite in [None, Some(punch), Some(shelf)] {
+            s.favorite = favorite;
+            let restored = Settings::parse(&s.snapshot(false)).unwrap();
+            assert_eq!(restored, s);
+            assert_eq!(restored.mix.gain_at_band(0), shelf.gain_at_band(0));
+        }
+        let old = format!(
+            "{}\r\n{}\r\n3,1,1,0,1,en,local,shelf\r\nlocal",
+            punch.encode(),
+            shelf.encode()
+        );
+        s.mix = punch;
+        assert_eq!(Settings::parse(&old).unwrap(), s);
+        assert_eq!(Settings::parse(&s.snapshot(false)).unwrap(), s);
     }
     #[test]
     fn safe_restore() {

@@ -89,8 +89,8 @@ impl Meter {
     }
 }
 
-// Back off after failures and stop reopening a broken endpoint after three.
-// Keep checking the identity during backoff so changing devices works at once.
+// Exclusive playback can temporarily block loopback. Keep probing the same
+// endpoint at a low rate; a different default device bypasses the cooldown.
 #[derive(Default)]
 struct Retry {
     id: Vec<u16>,
@@ -104,12 +104,16 @@ impl Retry {
             self.id = id.to_vec();
             self.stable();
         }
-        self.failures < 3 && self.retry_at.is_none_or(|time| now >= time)
+        self.retry_at.is_none_or(|time| now >= time)
     }
 
     fn failure(&mut self, now: Instant) {
-        self.failures += 1;
-        let delay = if self.failures == 1 { 2500 } else { 8000 };
+        self.failures = self.failures.saturating_add(1);
+        let delay = match self.failures {
+            1 => 2500,
+            2 => 8000,
+            _ => 30_000,
+        };
         self.retry_at = Some(now + Duration::from_millis(delay));
     }
 
@@ -369,11 +373,30 @@ mod tests {
         let t = t + Duration::from_secs(8);
         assert!(retry.can_open(&[1], t));
         retry.failure(t);
-        assert!(!retry.can_open(&[1], t + Duration::from_secs(60)));
+        assert!(!retry.can_open(&[1], t + Duration::from_secs(29)));
+        let t = t + Duration::from_secs(30);
+        assert!(retry.can_open(&[1], t));
+        retry.failure(t);
         assert!(retry.can_open(&[2], t));
         retry.failure(t);
         retry.stable();
         assert!(retry.can_open(&[2], t));
+    }
+
+    #[test]
+    fn retries_survive_a_long_exclusive_session() {
+        let mut retry = Retry::default();
+        let mut t = Instant::now();
+        for _ in 0..300 {
+            assert!(retry.can_open(&[1], t));
+            retry.failure(t);
+            assert!(!retry.can_open(&[1], t));
+            t += Duration::from_secs(30);
+        }
+        assert!(retry.can_open(&[1], t));
+        retry.stable();
+        retry.failure(t);
+        assert!(retry.can_open(&[1], t + Duration::from_millis(2500)));
     }
 
     #[test]

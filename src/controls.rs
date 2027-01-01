@@ -35,22 +35,31 @@ impl Controls {
         levels: [f32; 40],
         master_label: &str,
     ) -> Option<Action> {
-        let p = ui.painter();
         let top = rect(18., 52., 1044., 236.);
         let bottom = rect(18., 299., 1044., 242.);
-        paint::panels(p, top, bottom, opts);
+        paint::panels(ui.painter(), top, bottom, opts);
 
         let mut next = mix;
         if let Some(value) = self.bass.show(ui, opts, Control::Bass, mix.bass) {
             next.bass = value;
             next.legacy_bass = false;
         }
-        if let Some(value) = self.master.show(ui, opts, Control::Master, mix.master)
-            && mix.enabled
+        let mut master_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("master")
+                .max_rect(Control::Master.area()),
+        );
+        if !mix.enabled {
+            master_ui.disable();
+        }
+        if let Some(value) = self
+            .master
+            .show(&master_ui, opts, Control::Master, mix.master)
         {
             next.master = value;
         }
         let master_clicked = master_subtitle(ui, opts, mix, master_label);
+        let p = ui.painter();
         self.analyzer.show(p, opts, mix, levels);
 
         for (i, band) in self.bands.iter_mut().enumerate() {
@@ -475,6 +484,50 @@ impl Fader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bypassed_master_does_not_preview_or_commit_a_drag() {
+        let ctx = egui::Context::default();
+        crate::art::setup(&ctx, true);
+        let mut controls = Controls::default();
+        let opts = Options {
+            reduce_motion: true,
+            ..Default::default()
+        };
+        let start = pos2(948., 155.);
+        let end = pos2(948., 125.);
+        let pointer = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for enabled in [false, true] {
+            let mix = Mix {
+                enabled,
+                ..Default::default()
+            };
+            let mut frame = |event| {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, crate::art::SIZE)),
+                    events: vec![event],
+                    ..Default::default()
+                };
+                let mut action = None;
+                let _ = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        action = controls.show(ui, mix, &opts, [0.; 40], "");
+                    });
+                });
+                (controls.master.drag.is_some(), action)
+            };
+            frame(Event::PointerMoved(start));
+            assert_eq!(frame(pointer(start, true)), (enabled, None));
+            assert_eq!(frame(Event::PointerMoved(end)), (enabled, None));
+            let expected = enabled.then_some(Action::Edit(Mix { master: 8, ..mix }));
+            assert_eq!(frame(pointer(end, false)), (false, expected));
+        }
+    }
 
     #[test]
     fn master_locks_one_axis_and_spans_the_full_range_at_each_speed() {
