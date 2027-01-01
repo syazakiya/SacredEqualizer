@@ -300,7 +300,14 @@ impl Studio {
         } else if local {
             (
                 self.player.title(),
-                o.t("Локальный файл").into(),
+                o.t(if !self.player.waiting() {
+                    "Локальный файл"
+                } else if self.selected.id.is_empty() {
+                    "Выход отключён · позиция сохранена"
+                } else {
+                    "На паузе · нажмите ▶ для продолжения"
+                })
+                .into(),
                 o.t("К медиапанели").into(),
                 self.player.position(),
                 self.player.duration(),

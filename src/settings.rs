@@ -1,4 +1,4 @@
-use crate::mix::Mix;
+use crate::{mix::Mix, output::Pin};
 use egui::Color32;
 use std::{
     collections::HashMap,
@@ -75,11 +75,12 @@ impl Options {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub mix: Mix,
     pub favorite: Option<Mix>,
     pub opts: Options,
+    pub output: Option<Pin>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -87,6 +88,7 @@ impl Default for Settings {
             mix: Mix::default().tone(1),
             favorite: None,
             opts: Options::default(),
+            output: None,
         }
     }
 }
@@ -163,6 +165,7 @@ impl Settings {
             mix,
             favorite,
             opts,
+            output: rows.next().and_then(Pin::parse),
         })
     }
     fn snapshot(&self, linked: bool) -> String {
@@ -185,7 +188,7 @@ impl Settings {
         let curve = |mix: Mix| if mix.legacy_bass { "shelf" } else { "punch" };
         let o = self.opts;
         format!(
-            "{}\r\n{}\r\n{},{},{},{},{},{},{drive},{},{},{}\r\n{mode}",
+            "{}\r\n{}\r\n{},{},{},{},{},{},{drive},{},{},{}\r\n{mode}\r\n{}",
             m.encode(),
             self.favorite.map(|s| s.encode()).unwrap_or_default(),
             o.theme,
@@ -196,7 +199,8 @@ impl Settings {
             CODES[o.language],
             curve(f),
             curve(m),
-            m.held_db
+            m.held_db,
+            self.output.as_ref().map(Pin::encode).unwrap_or_default()
         )
     }
     pub fn backup_unreadable() -> io::Result<()> {
@@ -257,6 +261,25 @@ mod tests {
         assert_eq!(Settings::parse(&old).unwrap(), s);
         assert_eq!(Settings::parse(&s.snapshot(false)).unwrap(), s);
     }
+    #[test]
+    fn pin_and_old_preferences_round_trip_without_restoring_gain() {
+        let mut s = Settings::default();
+        let pin = Pin {
+            id: "{0.0.0.00000000}.{00000000-1234-5678-9999-000000000000}".into(),
+            name: "Динамики · USB".into(),
+        };
+        s.output = Some(pin.clone());
+        s.opts.warnings = false;
+        s.mix.master = 48;
+        for linked in [true, false] {
+            let restored = Settings::parse(&s.snapshot(linked)).unwrap();
+            assert_eq!(restored.output.as_ref(), Some(&pin));
+            assert!(!restored.opts.warnings);
+            assert_eq!(restored.mix.master, 0);
+        }
+        assert!(Pin::parse("render\t\tSpeaker").is_none());
+    }
+
     #[test]
     fn safe_restore() {
         let mut s = Settings::default();

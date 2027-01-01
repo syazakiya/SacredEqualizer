@@ -4,7 +4,7 @@ use crate::{
     settings::{COLORS, LANGS},
 };
 
-fn selected(on: bool, accent: Color32) -> (Color32, Color32) {
+pub(super) fn selected(on: bool, accent: Color32) -> (Color32, Color32) {
     if on { (accent, BASE) } else { (TILE, LIGHT) }
 }
 impl Studio {
@@ -46,7 +46,7 @@ impl Studio {
             Color32::from_rgb(22, 24, 30),
         );
         let back = match page {
-            Page::Settings | Page::Presets => None,
+            Page::Settings | Page::Presets | Page::Outputs => None,
             Page::Cable => Some(Page::Windows),
             _ => Some(Page::Settings),
         };
@@ -57,6 +57,7 @@ impl Studio {
             Page::Languages => "Язык",
             Page::About => "О приложении",
             Page::Windows => "EQ Windows",
+            Page::Outputs => "Выход плеера",
             Page::Cable => "Звук приложения",
         };
         label(ui, x, 37., o.t(title), 21., LIGHT, true);
@@ -70,9 +71,14 @@ impl Studio {
         if ui.is_enabled() && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             self.drawer = back;
         }
-        let prev = self.settings;
+        let prev = self.settings.clone();
         match page {
             Page::Settings => self.settings_page(ui, x),
+            Page::Outputs => {
+                if let Err(e) = self.outputs_page(ui, x) {
+                    self.error(e);
+                }
+            }
             Page::Presets => self.presets(ui, x),
             Page::Windows => {
                 if let Err(e) = self.windows(ui, x) {
@@ -426,7 +432,7 @@ impl Studio {
         let y = if cable {
             226.
         } else if linked {
-            431.
+            482.
         } else {
             392.
         };
@@ -441,6 +447,27 @@ impl Studio {
             "Включите трек и выберите приложение. Sacred настроит выход через виртуальный кабель в Windows."
         };
         text_block(ui, x, y + 20., 322., o.t(app_hint), 13., MUTED);
+        if linked
+            && self.settings.mix.enabled
+            && self.boost_blocker().is_none()
+            && self.apply_at.is_none()
+        {
+            let action = "Применить EQ заново";
+            if button(
+                ui,
+                rect(x, 411., 322., 36.),
+                o.t(if self.sent_until.is_some() {
+                    "Профиль отправлен · 0 дБ"
+                } else {
+                    action
+                }),
+                TILE,
+                o.accent(),
+            ) && self.sent_until.is_none()
+            {
+                self.ask(action, format!("{}\n\n{}", o.t("Убавьте громкость и поставьте музыку на паузу."), o.t("Профиль будет проверен и отправлен в APO с усилением 0 дБ. Это повлияет на все выходы APO.")), "Применить", Task::Reapply);
+            }
+        }
         if linked || self.uncertain_apo {
             return Ok(());
         }

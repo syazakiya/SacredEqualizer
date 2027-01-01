@@ -1,6 +1,8 @@
-//! Read-only diagnostics for the default Windows multimedia output. Registration
+//! Read-only diagnostics for Windows multimedia outputs. Registration
 //! is not evidence that the audio engine actually loaded or ran an effect.
 use std::io::{self, ErrorKind};
+mod watch;
+pub use watch::Watch;
 use winreg::{
     RegKey,
     enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY},
@@ -8,6 +10,13 @@ use winreg::{
 
 const SYS_FX: &str = "{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},5";
 const POST_MIX: &str = "{EC1CC9CE-FAED-4822-828A-82A81A6F018F}";
+
+pub fn invalidates_stream(error: &cpal::Error) -> bool {
+    !matches!(
+        error.kind(),
+        cpal::ErrorKind::Xrun | cpal::ErrorKind::RealtimeDenied
+    )
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Effects {
@@ -25,7 +34,74 @@ pub struct Output {
     pub effects: Effects,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pin {
+    pub id: String,
+    pub name: String,
+}
+
+impl Pin {
+    pub fn matches(&self, output: &Output) -> bool {
+        !self.id.is_empty() && self.id.eq_ignore_ascii_case(&output.id)
+    }
+
+    pub fn parse(line: &str) -> Option<Self> {
+        let (id, name) = line.strip_prefix("render\t")?.split_once('\t')?;
+        if id.is_empty()
+            || id.len() > 1024
+            || id.contains(char::is_control)
+            || name.contains(char::is_control)
+        {
+            return None;
+        }
+        Some(Self {
+            id: id.to_owned(),
+            name: name.to_owned(),
+        })
+    }
+
+    pub fn encode(&self) -> String {
+        format!(
+            "render\t{}\t{}",
+            self.id,
+            self.name.replace(char::is_control, " ")
+        )
+    }
+}
+
 impl Output {
+    pub fn scan() -> Result<Vec<Self>, String> {
+        let mut outputs = crate::routing::render_list()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|(id, name)| Self {
+                effects: registry(&id).unwrap_or_default(),
+                id,
+                name,
+            })
+            .collect::<Vec<_>>();
+        outputs.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+        Ok(outputs)
+    }
+
+    pub fn select(&self, pin: Option<&Pin>, outputs: &[Self]) -> Self {
+        match pin {
+            None => self.clone(),
+            Some(pin) => outputs
+                .iter()
+                .find(|o| pin.matches(o))
+                .cloned()
+                .unwrap_or_default(),
+        }
+    }
+
+    pub fn pin(&self) -> Pin {
+        Pin {
+            id: self.id.clone(),
+            name: self.name.clone(),
+        }
+    }
+
     pub fn read() -> Self {
         let Ok((id, name)) = crate::routing::default_render() else {
             return Self::default();

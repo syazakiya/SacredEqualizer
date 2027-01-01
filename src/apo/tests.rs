@@ -9,6 +9,36 @@ fn fresh(data: &[u8]) -> TempDir {
 }
 
 #[test]
+fn reapply_is_zero_only_and_respects_bypass_and_foreign_changes() {
+    let tmp = fresh(b"# before");
+    let path = tmp.path().join(PROFILE);
+    let cfg = tmp.path().join(CONFIG);
+    let zero = Mix {
+        drive_version: 4,
+        ..Mix::default().tone(1)
+    };
+    let mut link = Apo::connect(tmp.path(), zero).unwrap();
+    let config = fs::read(&cfg).unwrap();
+    let curve = fs::read(&path).unwrap();
+    link.apply_test_module(Mix { master: 48, ..zero }).unwrap();
+    link.reapply_zero().unwrap();
+    assert_eq!(link.current(), zero);
+    assert_eq!(fs::read(&path).unwrap(), curve);
+    link.reapply_zero().unwrap();
+    assert_eq!(fs::read(&cfg).unwrap(), config);
+    fs::write(&cfg, b"# foreign config").unwrap();
+    assert!(link.reapply_zero().is_err());
+    fs::write(&cfg, config).unwrap();
+    fs::write(&path, b"# other profile").unwrap();
+    assert!(link.reapply_zero().is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"# other profile");
+    fs::write(&path, curve).unwrap();
+    link.bypass().unwrap();
+    assert!(link.reapply_zero().is_err());
+    assert!(!Apo::detect(tmp.path()).unwrap().unwrap().current().enabled);
+}
+
+#[test]
 fn wpf_zero_profile_round_trips_and_all_drives_have_one_guard() {
     let zero = concat!(
         "# Sacred Equalizer: managed profile\r\n# Sacred Equalizer\r\n# Sacred Master 4\r\n",

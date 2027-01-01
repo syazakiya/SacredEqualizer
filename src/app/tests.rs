@@ -287,6 +287,133 @@ fn bass_cut_in_apo_holds_the_dry_gain_until_explicit_release() {
 }
 
 #[test]
+fn reapply_asks_first_and_is_cancelled_when_the_device_changes() {
+    let mut h = Harness::new();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.txt"), b"# tests").unwrap();
+    h.app.installed = true;
+    h.app.settings.opts.warnings = false;
+    h.app.apo = Some(Apo::connect(dir.path(), h.app.settings.mix).unwrap());
+    h.app.drawer = Some(Page::Windows);
+    h.frame(vec![]);
+    h.click(890., 429.);
+    assert!(matches!(
+        h.app.dialog.as_ref().and_then(|d| d.task.as_ref()),
+        Some(Task::Reapply)
+    ));
+    h.app
+        .update_route(h.app.endpoint.clone(), true, false)
+        .unwrap();
+    assert!(h.app.dialog.is_none() && h.app.sent_until.is_none());
+    h.app
+        .observe_output(Output {
+            effects: Effects::Disabled,
+            ..h.app.endpoint.clone()
+        })
+        .unwrap();
+    h.click(890., 429.);
+    assert!(h.app.dialog.is_none());
+    assert!(h.app.perform(Task::Reapply).is_err());
+    h.app
+        .observe_output(Output {
+            effects: Effects::Registered,
+            ..h.app.endpoint.clone()
+        })
+        .unwrap();
+    h.click(890., 429.);
+    let task = h.app.dialog.take().unwrap().task.unwrap();
+    h.app.perform(task).unwrap();
+    assert!(h.app.sent_until.is_some());
+    assert_eq!(
+        Apo::detect(dir.path()).unwrap().unwrap().current(),
+        h.app.settings.mix
+    );
+}
+
+#[test]
+fn output_picker_remembers_id_and_never_falls_back_by_name() {
+    let mut h = Harness::new();
+    h.app.settings.opts.warnings = false;
+    h.app.settings.mix.master = 28;
+    h.click(335., 22.);
+    assert_eq!(h.app.drawer, Some(Page::Outputs));
+    h.click(880., 243.);
+    assert_eq!(h.app.selected.id, "speakers");
+    assert_eq!(h.app.settings.mix.master, 0);
+    let pin = h.app.selected.pin();
+    assert_eq!(h.app.settings.output.as_ref(), Some(&pin));
+    let original = h.app.endpoint.clone();
+    let saved = h.app.outputs.pop().unwrap();
+    let other = Output {
+        id: "identical name".into(),
+        ..saved.clone()
+    };
+    h.app.outputs.push(other.clone());
+    h.app.observe_output(other).unwrap();
+    assert!(h.app.selected.id.is_empty());
+    assert_eq!(h.app.settings.output.as_ref(), Some(&pin));
+    h.app.outputs.push(Output {
+        name: "renamed".into(),
+        ..saved
+    });
+    h.app.observe_output(original.clone()).unwrap();
+    assert_eq!(h.app.selected.id, "speakers");
+    assert_eq!(h.app.selected.name, "renamed");
+    h.click(900., 146.);
+    assert_eq!(h.app.settings.output, None);
+    assert_eq!(h.app.selected, original);
+    assert!(!h.app.settings.opts.warnings);
+}
+
+#[test]
+fn fast_default_round_trip_in_tray_cancels_gain_even_when_pinned() {
+    let mut h = Harness::new();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.txt"), b"# tests").unwrap();
+    let zero = Mix {
+        drive_version: 4,
+        ..Mix::default()
+    };
+    h.app.apo = Some(Apo::connect(dir.path(), zero).unwrap());
+    h.app.settings.mix = zero;
+    h.app.settings.opts.warnings = false;
+    h.app.choose_output(Some(h.app.outputs[1].pin())).unwrap();
+    h.app.minimized = true;
+    h.app.edit(Mix { master: 48, ..zero });
+    assert!(h.app.apply_at.is_some());
+    h.app
+        .update_route(h.app.endpoint.clone(), true, false)
+        .unwrap();
+    assert_eq!(h.app.selected.id, "speakers");
+    assert!(h.app.apply_at.is_none());
+    assert_eq!(h.app.settings.mix, zero);
+    assert_eq!(Apo::detect(dir.path()).unwrap().unwrap().current(), zero);
+}
+
+#[test]
+fn disabled_pinned_output_blocks_shared_boost_even_if_default_is_ready() {
+    let mut h = Harness::new();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.txt"), b"# tests").unwrap();
+    let zero = Mix {
+        drive_version: 4,
+        ..Mix::default()
+    };
+    h.app.apo = Some(Apo::connect(dir.path(), zero).unwrap());
+    h.app.settings.mix = zero;
+    h.app.settings.opts.warnings = false;
+    h.app.outputs[1].effects = Effects::Disabled;
+    h.app.choose_output(Some(h.app.outputs[1].pin())).unwrap();
+    h.app.edit(Mix { master: 12, ..zero });
+    assert_eq!(
+        h.app.dialog.take().unwrap().body,
+        "Windows audio effects are off"
+    );
+    assert_eq!(h.app.settings.mix.master, 0);
+    assert!(h.app.apply_at.is_none());
+}
+
+#[test]
 fn default_output_change_drops_queued_boost_and_stale_confirmation() {
     let mut h = Harness::new();
     let dir = tempfile::tempdir().unwrap();

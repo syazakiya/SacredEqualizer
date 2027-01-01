@@ -1,3 +1,4 @@
+use super::drawers::selected as selected_color;
 use super::*;
 use crate::cable::{Endpoint, same};
 
@@ -62,6 +63,209 @@ fn preserve(previous: Option<&Endpoint>, current: &[Endpoint]) -> usize {
         .unwrap_or_default()
 }
 impl Studio {
+    pub(super) fn output_button(&mut self, ui: &mut Ui) {
+        let o = self.settings.opts;
+        let missing = self.selected.id.is_empty();
+        let name = if missing {
+            o.t("Выход недоступен")
+        } else if self.selected.name.is_empty() {
+            o.t("Выход плеера")
+        } else {
+            &self.selected.name
+        };
+        let area = rect(235., 9., 258., 30.);
+        let response = ui
+            .interact(area, ui.id().with("render-picker"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let color = if missing {
+            Color32::from_rgb(255, 176, 119)
+        } else if response.hovered() {
+            o.accent()
+        } else {
+            MUTED
+        };
+        if response.hovered() || response.has_focus() {
+            ui.painter().rect_filled(area, 7., TILE);
+        }
+        ui.painter().text(
+            pos2(245., 24.),
+            Align2::LEFT_CENTER,
+            "\u{e767}",
+            icon_font(15.),
+            color,
+        );
+        line(ui, rect(268., 9., 196., 30.), name, bold(12.), color, false);
+        ui.painter().add(Shape::line(
+            vec![pos2(473., 22.), pos2(477., 26.), pos2(481., 22.)],
+            Stroke::new(1.5_f32, color),
+        ));
+        let tip = format!(
+            "{}: {}",
+            o.t("Выход плеера"),
+            if missing { name } else { &self.selected.name }
+        );
+        response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), &tip));
+        if response.on_hover_text(tip).clicked() {
+            self.drawer = Some(Page::Outputs);
+            if let Err(e) = self.check_output() {
+                self.error(e);
+            }
+        }
+    }
+
+    pub(super) fn outputs_page(&mut self, ui: &mut Ui, x: f32) -> Result<(), String> {
+        let o = self.settings.opts;
+        let pin = self.settings.output.as_ref();
+        let missing = self.selected.id.is_empty();
+        let name = if missing {
+            pin.map_or(o.t("Нет устройства вывода."), |p| {
+                &p.name
+            })
+        } else {
+            &self.selected.name
+        };
+        let warning = Color32::from_rgb(255, 176, 119);
+        let color = if missing { warning } else { o.accent() };
+        let area = rect(x, 66., 322., 24.);
+        line(ui, area, name, bold(15.), color, false);
+        ui.interact(area, ui.id().with("selected"), Sense::hover())
+            .on_hover_text(name);
+        let status = if missing {
+            "Выход недоступен"
+        } else {
+            self.selected.warning().unwrap_or("APO зарегистрирован")
+        };
+        line(
+            ui,
+            rect(x, 92., 322., 22.),
+            o.t(status),
+            FontId::proportional(12.),
+            if missing || self.selected.warning().is_some() {
+                warning
+            } else {
+                MUTED
+            },
+            false,
+        );
+        let (bg, fg) = selected_color(pin.is_none(), o.accent());
+        let auto = format!("{}  ·  {}", o.t("Авто"), o.t("Как в Windows"));
+        let choose_auto = button(ui, rect(x, 130., 322., 39.), &auto, bg, fg);
+        let mut choice = None;
+        let mut list = ui.new_child(
+            UiBuilder::new()
+                .id_salt("render-list")
+                .max_rect(rect(x, 179., 322., 193.)),
+        );
+        ScrollArea::vertical()
+            .max_height(193.)
+            .auto_shrink([false, false])
+            .show(&mut list, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.;
+                for output in &self.outputs {
+                    let on = pin.is_some_and(|p| p.matches(output));
+                    let (bg, fg) = selected_color(on, o.accent());
+                    let (area, _) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 39.), Sense::hover());
+                    let response = ui
+                        .interact(area, ui.id().with(&output.id), Sense::click())
+                        .on_hover_cursor(CursorIcon::PointingHand);
+                    let duplicate = self
+                        .outputs
+                        .iter()
+                        .any(|other| other.name == output.name && other.id != output.id);
+                    let title = if duplicate || output.name.is_empty() {
+                        let suffix = output.id.trim_end_matches('}');
+                        let start = suffix.char_indices().rev().nth(5).map_or(0, |(i, _)| i);
+                        format!("{} · {}", &suffix[start..], output.name)
+                    } else {
+                        output.name.clone()
+                    };
+                    response.widget_info(|| {
+                        WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), &title)
+                    });
+                    ui.painter().rect_filled(
+                        area,
+                        7.,
+                        if response.hovered() || response.has_focus() {
+                            bg.lerp_to_gamma(LIGHT, 0.09)
+                        } else {
+                            bg
+                        },
+                    );
+                    let inner = area.shrink2(vec2(12., 0.));
+                    if on {
+                        label(ui, inner.left(), inner.center().y, "✓", 12., fg, true);
+                    } else {
+                        ui.painter().text(
+                            inner.left_center(),
+                            Align2::LEFT_CENTER,
+                            "\u{e767}",
+                            icon_font(14.),
+                            if output.id == self.endpoint.id {
+                                o.accent()
+                            } else {
+                                MUTED
+                            },
+                        );
+                    }
+                    line(
+                        ui,
+                        rect(inner.left() + 24., area.top(), inner.width() - 24., 39.),
+                        &title,
+                        bold(13.),
+                        fg,
+                        false,
+                    );
+                    let hint = if output.id == self.endpoint.id {
+                        format!("{} {}", o.t("Выход Windows:"), title)
+                    } else {
+                        title
+                    };
+                    if response.on_hover_text(hint).clicked() {
+                        choice = Some(output.pin());
+                    }
+                }
+            });
+        if choose_auto || choice.is_some() {
+            self.choose_output(choice)?;
+        }
+        text_block(ui, x, 385., 322., o.t(if missing && self.settings.output.is_some() {
+            "Подключите выбранное устройство или выберите другое. Плеер сохранит позицию до нажатия ▶."
+        } else {
+            "Выбор меняет выход плеера и спектра. Другие приложения сохраняют свои выходы. При смене выхода трек встанет на паузу."
+        }), 12., MUTED);
+        if button(
+            ui,
+            rect(x, 454., 322., 34.),
+            o.t("Обновить список"),
+            CLEAR,
+            MUTED,
+        ) {
+            self.check_output()?;
+        }
+        if button(
+            ui,
+            rect(x, 498., 322., 37.),
+            o.t("Звук в Windows  ↗"),
+            TILE,
+            LIGHT,
+        ) {
+            platform::open("ms-settings:sound")?;
+        }
+        if button(
+            ui,
+            rect(x, 546., 322., 37.),
+            o.t("EQ Windows  ›"),
+            TILE,
+            o.accent(),
+        ) {
+            self.drawer = Some(Page::Windows);
+            if self.media.is_some() {
+                self.detect()?;
+            }
+        }
+        Ok(())
+    }
     fn vb_download(&mut self) {
         self.ask("VB-CABLE · VB-Audio",format!("download.vb-audio.com · ZIP · 1.3 MB\n\n{}",self.settings.opts.t("Распакуйте ZIP. Запустите VBCABLE_Setup_x64.exe от администратора, нажмите Install Driver и перезагрузите ПК.")),"Скачать VB-CABLE",Task::DownloadCable);
     }

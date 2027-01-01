@@ -158,6 +158,29 @@ impl Apo {
         self.apply_with(mix, crate::platform::installed_module)
     }
 
+    /// A manual refresh never activates an off profile or restores a VST.
+    /// If the bytes already match, signal a reload only after both files have
+    /// been re-verified, with write/delete sharing denied through the touch.
+    pub fn reapply_zero(&mut self) -> Result<(), String> {
+        if !self.linked || !self.current.enabled {
+            return Err("Обработка отключена".into());
+        }
+        let mix = Mix {
+            master: 0,
+            ..self.current
+        };
+        if self.needs_reset() {
+            return self.apply(mix);
+        }
+        let _writer = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = files::directory(&self.dir)?;
+        let _config = files::verify(&dir.join(CONFIG), Some(&self.config), false)?;
+        if profile::encode(mix)? != self.profile {
+            return Err("Проверьте профиль APO".into());
+        }
+        files::notify(&dir.join(PROFILE), &self.profile)
+    }
+
     #[cfg(test)]
     pub(crate) fn apply_test_module(&mut self, mix: Mix) -> Result<(), String> {
         self.apply_with(mix, || Some(crate::platform::RUST_MODULE))

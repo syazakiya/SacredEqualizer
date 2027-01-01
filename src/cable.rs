@@ -45,14 +45,14 @@ impl Devices {
             .map_err(err)?
             .filter_map(|device| {
                 Some(Endpoint {
-                    name: device.name().ok()?,
+                    name: device.description().ok()?.name().to_owned(),
                     device,
                 })
             })
             .partition(|d| is_cable(&d.name));
         inputs.sort_by_key(|d| !vb_cable(&d.name));
-        if let Some(default) = host.default_output_device() {
-            outputs.sort_by_key(|d| !same(&d.device, &default));
+        if let Ok((default, _)) = crate::routing::default_render() {
+            outputs.sort_by_key(|d| !d.device.id().is_ok_and(|id| id.id() == default));
         }
         Ok(Self { inputs, outputs })
     }
@@ -77,22 +77,27 @@ impl Cable {
         let dest = &output.device;
         let a = src.default_output_config().map_err(err)?;
         let b = dest.default_output_config().map_err(err)?;
-        let rate = b.sample_rate().0;
+        let rate = b.sample_rate();
         if [&a, &b].iter().any(|c| {
-            !(44100..=96000).contains(&c.sample_rate().0)
+            !(44100..=96000).contains(&c.sample_rate())
                 || c.channels() != 2
                 || c.sample_format() != SampleFormat::F32
         }) {
             return Err("В свойствах обоих устройств Windows выберите стерео, 48 000 Гц.".into());
         }
         let failed = Arc::new(AtomicBool::new(false));
-        let fail =
-            |flag: Arc<AtomicBool>| move |_: cpal::StreamError| flag.store(true, Ordering::Release);
-        let mut buffer = Buffered::new(a.sample_rate().0, rate);
+        let fail = |flag: Arc<AtomicBool>| {
+            move |e: cpal::Error| {
+                if crate::output::invalidates_stream(&e) {
+                    flag.store(true, Ordering::Release);
+                }
+            }
+        };
+        let mut buffer = Buffered::new(a.sample_rate(), rate);
         let queue = buffer.data.clone();
         let capture = src
             .build_input_stream(
-                &a.config(),
+                a.config(),
                 move |data: &[f32], _| {
                     for pair in data.as_chunks::<2>().0 {
                         queue.force_push(*pair);
@@ -111,7 +116,7 @@ impl Cable {
         let live = signal.clone();
         let render = dest
             .build_output_stream(
-                &b.config(),
+                b.config(),
                 move |data: &mut [f32], _| {
                     buffer.begin_block();
                     let mut audible = false;

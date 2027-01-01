@@ -6,7 +6,7 @@ use crate::{
     mix::{HZ, Mix},
     spectrum::Spectrum,
 };
-use rodio::{Decoder, OutputStream, OutputStreamBuilder, Source, mixer::Mixer};
+use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Source, mixer::Mixer};
 use std::f64::consts::{SQRT_2, TAU};
 use std::fs::File;
 use std::io::BufReader;
@@ -236,7 +236,7 @@ impl Pcm for FileDecoder {
         let Some(left) = self.next() else {
             return Ok(None);
         };
-        let right = if self.channels() == 2 {
+        let right = if self.channels().get() == 2 {
             self.next().unwrap_or(0.0)
         } else {
             left
@@ -257,7 +257,9 @@ fn decode(path: &Path) -> Result<(FileDecoder, f64), String> {
     })?;
     // Decoder::try_from(File) supplies the byte length for MP3/AAC seeking.
     let decoder = Decoder::try_from(file).map_err(|e| e.to_string())?;
-    if !(1..=2).contains(&decoder.channels()) || !(8000..=192000).contains(&decoder.sample_rate()) {
+    if !(1..=2).contains(&decoder.channels().get())
+        || !(8000..=192000).contains(&decoder.sample_rate().get())
+    {
         return Err("Нужен моно- или стереофайл с частотой от 8 до 192 кГц.".into());
     }
     let duration = decoder
@@ -466,11 +468,11 @@ impl Iterator for Playback {
 }
 
 impl Source for Playback {
-    fn channels(&self) -> u16 {
-        2
+    fn channels(&self) -> rodio::ChannelCount {
+        rodio::ChannelCount::new(2).unwrap()
     }
-    fn sample_rate(&self) -> u32 {
-        self.rate
+    fn sample_rate(&self) -> rodio::SampleRate {
+        rodio::SampleRate::new(self.rate).unwrap()
     }
     fn current_span_len(&self) -> Option<usize> {
         None
@@ -487,7 +489,7 @@ struct Track {
 }
 
 impl Track {
-    fn start(input: Input, mix: Mix, mixer: &Mixer) -> Result<Self, String> {
+    fn start(input: Input, mix: Mix, mixer: &Mixer, position: f64) -> Result<Self, String> {
         let transport = Arc::new(Transport {
             duration: OnceLock::new(),
             paused: AtomicBool::new(false),
@@ -495,11 +497,21 @@ impl Track {
             generation: AtomicU64::new(0),
             ended: AtomicU64::new(u64::MAX),
             progress: Mutex::new(Progress {
-                position: 0.0,
+                position,
                 levels: [0.0; 40],
             }),
         });
         let (commands, requests) = mpsc::channel();
+        // Request the seek before attaching a new decoder. Even a very fast
+        // callback cannot emit the start of the track on reconnection.
+        if position > 0.0 {
+            commands
+                .send(Command::Seek {
+                    seconds: position,
+                    generation: 0,
+                })
+                .map_err(|e| e.to_string())?;
+        }
         let (sender, blocks) = mpsc::sync_channel(3);
         let state = transport.clone();
         let mixer = mixer.clone();
@@ -519,7 +531,7 @@ impl Track {
         let builder = thread::Builder::new().name("local audio".into());
         let worker = match input {
             Input::Rodio(decoder, duration) => {
-                let rate = decoder.sample_rate();
+                let rate = decoder.sample_rate().get();
                 attach(rate, duration);
                 builder.spawn(move || produce(decoder, rate, duration, mix, requests, sender))
             }
@@ -538,6 +550,12 @@ impl Track {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Bookmark {
+    position: f64,
+    duration: f64,
+}
+
 #[derive(Default)]
 pub struct Player {
     files: Vec<PathBuf>,
@@ -545,7 +563,9 @@ pub struct Player {
     mix: Mix,
     track: Option<Track>,
     mixer: Option<Mixer>,
-    stream: Option<OutputStream>,
+    stream: Option<MixerDeviceSink>,
+    target: String,
+    parked: Option<Bookmark>,
     output: Option<cpal::Device>,
     cable_input: Option<cpal::Device>,
     output_failed: Arc<AtomicBool>,
@@ -554,6 +574,32 @@ pub struct Player {
 impl Player {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn waiting(&self) -> bool {
+        self.parked.is_some()
+    }
+
+    pub fn output_failed(&self) -> bool {
+        self.output_failed.load(Ordering::Acquire)
+    }
+
+    /// Drop the old renderer and its entire queue before any new route can
+    /// start. Preserve the playlist, including a paused or disconnected item.
+    pub fn route_to(&mut self, id: &str, invalidated: bool) {
+        if !invalidated && self.target.eq_ignore_ascii_case(id) {
+            return;
+        }
+        if let Some(track) = &self.track {
+            track.transport.paused.store(true, Ordering::Release);
+            self.parked = Some(Bookmark {
+                position: self.position(),
+                duration: self.duration(),
+            });
+        }
+        self.release_output();
+        self.target = id.to_owned();
+        self.mix.master = 0;
     }
 
     fn local_mix(&self) -> Mix {
@@ -598,15 +644,18 @@ impl Player {
 
     fn load(&mut self, index: usize) -> Result<(), String> {
         self.stop();
+        self.parked = None;
         self.index = index;
-        if let Err(error) = self.start(index) {
-            self.close();
+        if let Err(error) = self.start(index, 0.0) {
+            if !self.waiting() {
+                self.close();
+            }
             return Err(error);
         }
         Ok(())
     }
 
-    fn start(&mut self, index: usize) -> Result<(), String> {
+    fn start(&mut self, index: usize, position: f64) -> Result<(), String> {
         let path = &self.files[index];
         let input = if path
             .extension()
@@ -618,16 +667,34 @@ impl Player {
             Input::Rodio(decoder, duration)
         };
         if self.mixer.is_none() {
-            let failed = self.output_failed.clone();
+            self.parked.get_or_insert(Bookmark {
+                position,
+                duration: match &input {
+                    Input::Rodio(_, duration) => *duration,
+                    Input::Wma(_) => 0.0,
+                },
+            });
             use cpal::traits::HostTrait;
+            // Always request a specific render endpoint, even in Auto mode.
+            // The OS default stream can reroute before we have reset Master.
+            if self.target.is_empty() {
+                return Err("Нет устройства вывода.".into());
+            }
+            let id = cpal::DeviceId::new(cpal::HostId::Wasapi, &self.target);
             let device = cpal::default_host()
-                .default_output_device()
+                .device_by_id(&id)
                 .ok_or("Нет устройства вывода.")?;
-            let mut stream = OutputStreamBuilder::from_device(device.clone())
+            self.output_failed = Arc::default();
+            let failed = self.output_failed.clone();
+            let mut stream = DeviceSinkBuilder::from_device(device.clone())
                 .and_then(|builder| {
                     builder
-                        .with_error_callback(move |_| failed.store(true, Ordering::Release))
-                        .open_stream_or_fallback()
+                        .with_error_callback(move |e| {
+                            if crate::output::invalidates_stream(&e) {
+                                failed.store(true, Ordering::Release);
+                            }
+                        })
+                        .open_sink_or_fallback()
                 })
                 .map_err(|e| e.to_string())?;
             stream.log_on_drop(false);
@@ -639,12 +706,14 @@ impl Player {
             input,
             self.local_mix(),
             self.mixer.as_ref().unwrap(),
+            position,
         )?);
+        self.parked = None;
         Ok(())
     }
 
     pub fn loaded(&self) -> bool {
-        self.track.is_some()
+        self.track.is_some() || self.waiting()
     }
 
     pub fn title(&self) -> String {
@@ -669,6 +738,9 @@ impl Player {
     }
 
     pub fn position(&self) -> f64 {
+        if let Some(saved) = self.parked {
+            return saved.position;
+        }
         self.track.as_ref().map_or(0.0, |t| {
             t.transport
                 .progress
@@ -680,6 +752,9 @@ impl Player {
     }
 
     pub fn duration(&self) -> f64 {
+        if let Some(saved) = self.parked {
+            return saved.duration;
+        }
         self.track
             .as_ref()
             .and_then(|t| t.transport.duration.get())
@@ -688,6 +763,9 @@ impl Player {
     }
 
     pub fn toggle(&mut self) -> Result<(), String> {
+        if let Some(saved) = self.parked {
+            return self.start(self.index, saved.position);
+        }
         if let Some(track) = &self.track {
             if track.transport.ended() {
                 track.transport.paused.store(false, Ordering::Relaxed);
@@ -708,6 +786,10 @@ impl Player {
     }
 
     pub fn seek(&mut self, seconds: f64) -> Result<(), String> {
+        if let Some(saved) = &mut self.parked {
+            saved.position = seconds.max(0.).min(saved.duration);
+            return Ok(());
+        }
         if let Some(track) = &self.track {
             let seconds = seconds.max(0.0).min(self.duration());
             let mut progress = track.transport.progress.lock().unwrap();
@@ -732,8 +814,13 @@ impl Player {
     }
 
     pub fn close(&mut self) {
-        self.stop();
         self.files.clear();
+        self.parked = None;
+        self.release_output();
+    }
+
+    fn release_output(&mut self) {
+        self.stop();
         self.mixer = None;
         self.stream = None;
         self.output = None;
@@ -741,10 +828,6 @@ impl Player {
     }
 
     pub fn tick(&mut self) -> Result<(), String> {
-        if self.output_failed.load(Ordering::Acquire) {
-            self.close();
-            return Err("Audio output device unavailable.".into());
-        }
         if let Some(track) = &self.track {
             if track.worker.is_finished() {
                 let track = self.track.take().unwrap();
@@ -787,6 +870,13 @@ mod tests {
     use super::*;
 
     const RATE: u32 = 48000;
+
+    fn offline_mixer(rate: u32) -> (Mixer, rodio::mixer::MixerSource) {
+        rodio::mixer::mixer(
+            rodio::ChannelCount::new(2).unwrap(),
+            rodio::SampleRate::new(rate).unwrap(),
+        )
+    }
 
     fn gain_db(mix: Mix, hz: f64) -> f64 {
         let mut processor = Processor::new(RATE, mix);
@@ -934,13 +1024,76 @@ mod tests {
     }
 
     #[test]
+    fn change_or_disconnect_parks_playlist_until_play_and_drops_buffered_boost() {
+        let temp = tempfile::tempdir().unwrap();
+        let track = temp.path().join("two.wav");
+        write_wav(&track, RATE);
+        for paused in [true, false] {
+            let (first, mut old) = offline_mixer(RATE);
+            let mut p = Player {
+                target: "USB".into(),
+                mixer: Some(first),
+                mix: Mix {
+                    master: 48,
+                    ..Mix::default()
+                },
+                ..Player::new()
+            };
+            p.open(vec![track.clone(), track.clone()]).unwrap();
+            p.skip(1).unwrap();
+            if paused {
+                p.toggle().unwrap();
+            }
+            p.seek(0.17).unwrap();
+            p.route_to("usb", false);
+            assert_eq!(p.playing(), !paused);
+            let stale_callback = p.output_failed.clone();
+            p.route_to("", true);
+            assert!(p.loaded() && p.waiting() && !p.playing());
+            assert_eq!(p.title(), "2/2    two");
+            assert_eq!(p.position(), 0.17);
+            assert_eq!(p.duration(), 0.25);
+            assert_eq!(p.mix.master, 0);
+            assert!(p.toggle().is_err()); // missing device never opens a fallback
+            assert!(old.by_ref().take(512).all(|s| s == 0.));
+            p.seek(0.18).unwrap();
+            p.route_to("Speakers", false);
+            p.route_to("USB", false);
+            stale_callback.store(true, Ordering::Release);
+            assert!(!p.output_failed());
+            assert_eq!(p.position(), 0.18);
+            assert_eq!(p.levels(), [0.; 40]);
+            let (second, mut new_output) = offline_mixer(44100);
+            p.mixer = Some(second);
+            p.tick().unwrap();
+            assert!(!p.playing());
+            p.toggle().unwrap();
+            assert!(p.playing() && !p.waiting());
+            let start = std::time::Instant::now();
+            loop {
+                let sample = new_output.next().unwrap();
+                if sample != 0. {
+                    // The file begins with positive samples; the saved section
+                    // is negative. Neither the intro nor boosted PCM may leak.
+                    assert!((-0.125..0.).contains(&sample), "{sample}");
+                    break;
+                }
+                assert!(start.elapsed() < Duration::from_secs(5));
+                thread::yield_now();
+            }
+            p.close();
+            assert!(!p.waiting() && !p.loaded());
+        }
+    }
+
+    #[test]
     fn offline_playlist_seek_pause_and_natural_end() {
         let temp = tempfile::tempdir().unwrap();
         let a = temp.path().join("a.wav");
         let b = temp.path().join("b.wav");
         write_wav(&a, RATE);
         write_wav(&b, RATE);
-        let (mixer, mut output) = rodio::mixer::mixer(2, RATE);
+        let (mixer, mut output) = offline_mixer(RATE);
         let mut player = Player {
             mixer: Some(mixer),
             ..Player::new()
@@ -1005,7 +1158,7 @@ mod tests {
     #[test]
     fn wma_open_errors_are_reported_by_the_worker() {
         let temp = tempfile::tempdir().unwrap();
-        let (mixer, _output) = rodio::mixer::mixer(2, RATE);
+        let (mixer, _output) = offline_mixer(RATE);
         let mut player = Player {
             mixer: Some(mixer),
             ..Player::new()

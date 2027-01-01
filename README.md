@@ -10,7 +10,7 @@
 
 **Settings → Language**: English (default), Русский, Español, Deutsch, Français, Português (BR). System-wide EQ requires an existing Sacred Equalizer profile in Equalizer APO.
 
-**[Скачать Rust 3.0.0 для Windows x64](https://github.com/syazakiya/SacredEqualizer/releases/download/v3.0.0-rust.1/SacredEqualizerRust.exe)** · [Описание и ограничения](RUST.md). Это отдельная тестовая сборка. Установщик и автоматические обновления относятся к стабильной версии C#/WPF.
+**[Скачать Rust 3.0.1 для Windows x64](https://github.com/syazakiya/SacredEqualizer/releases/download/v3.0.1-rust.2/SacredEqualizerRust.exe)** · [Выбор выхода, описание и ограничения](RUST.md). Это отдельная тестовая сборка. Установщик и автоматические обновления относятся к стабильной версии C#/WPF.
 
 ### Установка и удаление
 

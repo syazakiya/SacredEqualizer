@@ -6,7 +6,7 @@ use crate::{
     media::Media,
     meter::Meter,
     mix::Mix,
-    output::{Effects, Output},
+    output::{Effects, Output, Pin, Watch},
     platform,
     player::Player,
     routing::{self, AudioApp, Route},
@@ -34,6 +34,7 @@ enum Page {
     Languages,
     About,
     Windows,
+    Outputs,
     Cable,
 }
 enum Job {
@@ -45,6 +46,7 @@ enum Job {
 enum Task {
     Edit(Mix),
     ResetMaster(Mix),
+    Reapply,
     Install,
     UninstallApo,
     DownloadCable,
@@ -80,6 +82,7 @@ pub struct Preview {
     page: Option<Page>,
     installed: bool,
     intro: bool,
+    unplugged: bool,
     uninstall_prompt: bool,
     started: Instant,
     requested: bool,
@@ -95,6 +98,7 @@ impl Preview {
             Some("presets") => Some(Page::Presets),
             Some("windows" | "windows-installed" | "uninstall") => Some(Page::Windows),
             Some("about") => Some(Page::About),
+            Some("outputs" | "unplugged") => Some(Page::Outputs),
             Some("cable") => Some(Page::Cable),
             _ => None,
         };
@@ -103,9 +107,10 @@ impl Preview {
             page,
             installed: matches!(
                 mode,
-                Some("windows-installed" | "uninstall" | "effects-off")
+                Some("windows-installed" | "uninstall" | "effects-off" | "outputs" | "unplugged")
             ),
             intro: mode == Some("intro"),
+            unplugged: mode == Some("unplugged"),
             uninstall_prompt: mode == Some("uninstall"),
             started: Instant::now(),
             requested: false,
@@ -155,6 +160,9 @@ pub struct Studio {
     media: Option<Media>,
     meter: Option<Meter>,
     endpoint: Output,
+    selected: Output,
+    outputs: Vec<Output>,
+    watch: Option<Watch>,
     check_output_at: Option<Instant>,
     cover: Option<Cover>,
     apo: Option<Apo>,
@@ -184,6 +192,8 @@ pub struct Studio {
     protect_settings: bool,
     apply_at: Option<Instant>,
     retry_until: Instant,
+    route_revision: u64,
+    sent_until: Option<Instant>,
     job: Option<(Job, JoinHandle<Result<(), String>>)>,
 }
 impl Studio {
@@ -194,7 +204,7 @@ impl Studio {
         } else {
             Ok(Settings::default())
         };
-        let mut settings = loaded.as_ref().copied().unwrap_or_default();
+        let mut settings = loaded.as_ref().cloned().unwrap_or_default();
         settings.opts.reduce_motion = !live || !platform::animations();
         let drawer = preview.as_ref().and_then(|p| p.page);
         if drawer.is_some() {
@@ -214,9 +224,23 @@ impl Studio {
                 },
             }
         };
+        let outputs = if live {
+            Vec::new()
+        } else {
+            vec![
+                endpoint.clone(),
+                Output {
+                    id: "speakers".into(),
+                    name: "Динамики (Realtek Audio)".into(),
+                    effects: Effects::Registered,
+                },
+            ]
+        };
         let mut s = Self {
-            settings,
             intro_until: None,
+            selected: endpoint.clone(),
+            outputs,
+            watch: live.then(|| Watch::new(ctx.clone()).ok()).flatten(),
             endpoint,
             check_output_at: live.then(|| Instant::now() + Duration::from_secs(1)),
             installed: preview.as_ref().is_some_and(|p| p.installed),
@@ -249,6 +273,7 @@ impl Studio {
             } else {
                 None
             },
+            settings,
             minimized: false,
             quitting: false,
             force_exit: false,
@@ -259,6 +284,8 @@ impl Studio {
             protect_settings: loaded.is_err(),
             apply_at: None,
             retry_until: Instant::now(),
+            route_revision: 0,
+            sent_until: None,
             job: None,
         };
         if let Err(e) = loaded {
@@ -269,6 +296,13 @@ impl Studio {
         }
         if s.preview.as_ref().is_some_and(|p| p.uninstall_prompt) {
             s.ask_uninstall();
+        }
+        if s.preview.as_ref().is_some_and(|p| p.unplugged) {
+            s.settings.output = Some(Pin {
+                id: "offline".into(),
+                name: "Наушники Bluetooth".into(),
+            });
+            s.selected = Output::default();
         }
         if s.dialog.is_none()
             && ((live && !s.settings.opts.reduce_motion)
@@ -290,18 +324,75 @@ impl Studio {
             return Ok(());
         }
         self.check_output_at = Some(Instant::now() + Duration::from_secs(1));
-        self.observe_output(Output::read())
+        let events = self
+            .watch
+            .as_ref()
+            .map(|w| w.take(&self.endpoint.id, &self.selected.id))
+            .unwrap_or_default();
+        self.refresh_outputs(events.default_changed, events.lost)
     }
+    fn refresh_outputs(&mut self, default_changed: bool, lost: bool) -> Result<(), String> {
+        let next = Output::read();
+        if self.settings.output.is_some() || self.drawer == Some(Page::Outputs) {
+            self.outputs = Output::scan().unwrap_or_default();
+        }
+        self.update_route(next, default_changed, lost || self.player.output_failed())
+    }
+    fn choose_output(&mut self, pin: Option<Pin>) -> Result<(), String> {
+        if self.settings.output == pin {
+            return Ok(());
+        }
+        self.settings.output = pin;
+        self.dirty();
+        if self.check_output_at.is_some() {
+            self.check_output()
+        } else {
+            self.update_route(self.endpoint.clone(), false, false)
+        }
+    }
+    #[cfg(test)]
     fn observe_output(&mut self, next: Output) -> Result<(), String> {
-        let changed = self.endpoint.changed(&next);
+        self.update_route(next, false, false)
+    }
+    fn update_route(
+        &mut self,
+        next: Output,
+        default_changed: bool,
+        lost: bool,
+    ) -> Result<(), String> {
+        let selected = next.select(self.settings.output.as_ref(), &self.outputs);
+        let system_changed = default_changed || self.endpoint.changed(&next);
+        let invalidated = lost || (default_changed && self.settings.output.is_none());
+        let changed = invalidated || self.selected.changed(&selected);
         self.endpoint = next;
-        if !changed || self.cable.is_some() {
+        if changed {
+            self.player.route_to(&selected.id, invalidated);
+            if let Some(meter) = &mut self.meter {
+                meter.follow("");
+            }
+        }
+        self.selected = selected;
+        if !(changed || system_changed && self.apo.is_some()) {
             return Ok(());
         }
         // A pending gesture or a confirmation belongs to the previous output.
+        self.route_revision = self.route_revision.wrapping_add(1);
+        self.sent_until = None;
         self.allow = false;
         self.controls = Controls::default();
-        if matches!(self.dialog.as_ref().and_then(|d| d.task.as_ref()), Some(Task::Edit(m)) if m.enabled)
+        let pending = self.dialog.as_ref().and_then(|d| d.task.as_ref());
+        if matches!(pending, Some(Task::Edit(m)) if m.enabled)
+            || matches!(
+                pending,
+                Some(
+                    Task::Open(_)
+                        | Task::Skip(_)
+                        | Task::Toggle
+                        | Task::Master
+                        | Task::Connect
+                        | Task::Reapply
+                )
+            )
         {
             self.dialog = None;
         }
@@ -310,6 +401,7 @@ impl Studio {
             self.sync_audio();
             return Ok(());
         };
+        let queued = self.apply_at.take().is_some();
         if self.uncertain_apo
             || matches!(
                 self.dialog.as_ref().and_then(|d| d.task.as_ref()),
@@ -321,16 +413,27 @@ impl Studio {
         let live = profile.current();
         // Discard queued active edits. Only remove a boost started in this
         // session; never publish a new curve or re-enable a bypassed profile.
-        if self.apply_at.take().is_some() {
+        if queued {
             self.settings.mix = live;
         }
         if live.uses_system_effect() {
             let zero = Mix { master: 0, ..live };
             let result = profile.apply(zero);
             self.settings.mix = profile.current();
-            result?;
+            if let Err(error) = result {
+                self.uncertain_apo = true;
+                return Err(error);
+            }
         }
         Ok(())
+    }
+    fn boost_blocker(&self) -> Option<&'static str> {
+        if self.uncertain_apo {
+            return Some("Проверьте профиль APO");
+        }
+        // The shared profile also affects the default device, even when
+        // the local player is pinned to a different endpoint.
+        self.endpoint.warning().or_else(|| self.selected.warning())
     }
     fn refresh_profile(&mut self, dir: Option<PathBuf>, installed: bool) -> Result<(), String> {
         self.installed = installed;
@@ -349,6 +452,7 @@ impl Studio {
             return Ok(());
         };
         self.flush()?;
+        let was_uncertain = self.uncertain_apo;
         let profile = match Apo::detect(&dir) {
             Ok(profile) => {
                 self.uncertain_apo = false;
@@ -361,10 +465,11 @@ impl Studio {
             }
         };
         if let Some(p) = &profile {
-            if self
-                .apo
-                .as_ref()
-                .is_some_and(|existing| existing.unchanged(p))
+            if !was_uncertain
+                && self
+                    .apo
+                    .as_ref()
+                    .is_some_and(|existing| existing.unchanged(p))
                 && self.settings.mix == p.current()
             {
                 self.apo = profile;
@@ -426,12 +531,13 @@ impl Studio {
         if self.apply_at.take().is_none() {
             return Ok(());
         }
+        let blocker = self.boost_blocker();
         let Some(profile) = &mut self.apo else {
             return Ok(());
         };
         let m = self.settings.mix;
         let result = if m.uses_system_effect()
-            && let Some(reason) = self.endpoint.warning()
+            && let Some(reason) = blocker
         {
             Err(reason.to_owned())
         } else {
@@ -444,6 +550,7 @@ impl Studio {
         result
     }
     fn commit(&mut self, m: Mix) -> Result<(), String> {
+        self.sent_until = None;
         let old = self.settings.mix;
         self.settings.mix = m;
         self.sync_audio();
@@ -483,7 +590,7 @@ impl Studio {
         }
         if self.apo.is_some()
             && m.master > 0
-            && let Some(message) = self.endpoint.warning()
+            && let Some(message) = self.boost_blocker()
         {
             self.error(message.to_owned());
             return;
@@ -586,7 +693,7 @@ impl Studio {
             m.master = 0;
             m.drive_version = 0;
             self.edit(m);
-        } else if let Some(message) = self.endpoint.warning() {
+        } else if let Some(message) = self.boost_blocker() {
             self.error(message.to_owned());
         } else {
             self.ask("Подключить усилитель",self.settings.opts.t("Поставьте музыку на паузу и убавьте громкость. Windows запросит установку Sacred Master 4 для Equalizer APO. Усиление начнётся с 0 дБ.").into(),"Подключить",Task::Master);
@@ -596,7 +703,45 @@ impl Studio {
         if self.preview.is_some() {
             return Ok(());
         }
+        if matches!(
+            task,
+            Task::Open(_)
+                | Task::Skip(_)
+                | Task::Toggle
+                | Task::Reapply
+                | Task::Master
+                | Task::Connect
+        ) || matches!(task, Task::Edit(m) if m.enabled)
+        {
+            let revision = self.route_revision;
+            self.check_output()?;
+            if revision != self.route_revision {
+                return Ok(());
+            }
+        }
+        if matches!(task, Task::Open(_) | Task::Skip(_) | Task::Toggle) {
+            if self.selected.id.is_empty() {
+                return Err("Нет устройства вывода.".into());
+            }
+            if self.uncertain_apo && self.apo.as_ref().is_some_and(Apo::needs_reset) {
+                return Err("Проверьте профиль APO".into());
+            }
+        }
         match task {
+            Task::Reapply => {
+                if let Some(reason) = self.boost_blocker() {
+                    return Err(reason.into());
+                }
+                if self.apply_at.is_some() || !self.settings.mix.enabled {
+                    return Err("Проверьте профиль APO".into());
+                }
+                let profile = self.apo.as_mut().ok_or("Профиль не подключён")?;
+                let result = profile.reapply_zero();
+                self.settings.mix = profile.current();
+                result?;
+                self.sent_until = Some(Instant::now() + Duration::from_secs(3));
+                self.dirty();
+            }
             Task::Edit(m) => self.commit(m)?,
             Task::ResetMaster(m) => {
                 self.commit(m)?;
@@ -752,12 +897,13 @@ impl Studio {
             return;
         }
         let requested = self.settings.mix;
-        let original = self.endpoint.clone();
+        let revision = self.route_revision;
         if let Err(e) = self.flush() {
             if e == apo::BUSY
                 && requested.enabled
                 && now < self.retry_until
-                && !original.changed(&self.endpoint)
+                && revision == self.route_revision
+                && !self.uncertain_apo
             {
                 // Only this one pending slot can be retried. A new edit,
                 // power-off, output change or exit supersedes it immediately.
@@ -770,8 +916,17 @@ impl Studio {
     }
     fn tick(&mut self) -> Result<(), String> {
         let now = Instant::now();
-        if self.check_output_at.is_some_and(|at| now >= at) {
-            self.check_output()?;
+        let events = self
+            .watch
+            .as_ref()
+            .map(|w| w.take(&self.endpoint.id, &self.selected.id))
+            .unwrap_or_default();
+        if self
+            .check_output_at
+            .is_some_and(|at| now >= at || events.refresh || self.player.output_failed())
+        {
+            self.check_output_at = Some(now + Duration::from_secs(1));
+            self.refresh_outputs(events.default_changed, events.lost)?;
         }
         if self.refresh_at.is_some_and(|at| now >= at) {
             self.refresh_at = None;
@@ -823,6 +978,9 @@ impl Studio {
         }
         if self.feedback.is_some_and(|(t, _)| now >= t) {
             self.feedback = None;
+        }
+        if self.sent_until.is_some_and(|t| now >= t) {
+            self.sent_until = None;
         }
         if self.cable.as_ref().is_some_and(Cable::take_failure) {
             self.request_stop(false);
@@ -928,9 +1086,11 @@ impl Studio {
         mark(ui.painter(), 21., 13., 22., None);
         label(ui, 52., 22., "Sacred Equalizer", 15., LIGHT, true);
         label(ui, 177., 22., env!("CARGO_PKG_VERSION"), 11., MUTED, false);
+        self.output_button(ui);
         if self.installed
             && self.cable.is_none()
-            && let Some(message) = self.endpoint.warning()
+            && self.drawer.is_none()
+            && let Some(message) = self.boost_blocker()
         {
             let warning = format!("{}  ›", o.t(message));
             if button(
@@ -940,7 +1100,13 @@ impl Studio {
                 CLEAR,
                 Color32::from_rgb(255, 176, 119),
             ) {
-                self.drawer = Some(Page::Windows);
+                self.drawer = Some(
+                    if self.endpoint.warning().is_none() && self.selected.warning().is_some() {
+                        Page::Outputs
+                    } else {
+                        Page::Windows
+                    },
+                );
             }
         }
         if button(ui, rect(818., 9., 110., 30.), o.t("Пресеты"), TILE, LIGHT) {
@@ -964,7 +1130,9 @@ impl Studio {
         let m = self.settings.mix;
         let o = self.settings.opts;
         self.header(ui);
-        let levels = if self.intro_until.is_some() {
+        let levels = if self.intro_until.is_some()
+            || (self.selected.id.is_empty() && self.cable.is_none())
+        {
             [0.; 40]
         } else if self.preview.is_some() {
             Preview::signal()
@@ -1017,7 +1185,10 @@ impl Studio {
     fn schedule(&self, ctx: &Context) {
         // The analyzer schedules its own next tick while bars are moving.
         // Keep only the transport and background work on a periodic timer.
-        let poll = if self.player.loaded() || self.cable.is_some() || self.job.is_some() {
+        let poll = if (self.player.loaded() && !self.player.waiting())
+            || self.cable.is_some()
+            || self.job.is_some()
+        {
             Some(if self.minimized { 100 } else { 32 })
         } else if !self.minimized {
             Some(120)
@@ -1030,8 +1201,9 @@ impl Studio {
             self.pending_apply(),
             self.save_at,
             self.refresh_at,
-            self.check_output_at
-                .filter(|_| !self.minimized || self.settings.mix.master > 0),
+            self.check_output_at.filter(|_| {
+                !self.minimized || self.settings.mix.master > 0 || self.player.loaded()
+            }),
             self.feedback.map(|(t, _)| t),
         ]
         .into_iter()
@@ -1102,8 +1274,14 @@ impl eframe::App for Studio {
         if let Some(r) = &self.media {
             r.active(active);
         }
-        if let Some(m) = &self.meter {
-            m.active(active && self.settings.opts.visual != 2 && self.cable.is_none());
+        if let Some(m) = &mut self.meter {
+            m.follow(
+                if active && self.settings.opts.visual != 2 && self.cable.is_none() {
+                    &self.selected.id
+                } else {
+                    ""
+                },
+            );
         }
         if self.minimized {
             self.apply_due();

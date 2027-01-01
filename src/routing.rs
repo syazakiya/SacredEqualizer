@@ -115,6 +115,12 @@ pub fn default_render() -> WinResult<(String, String)> {
     unsafe {
         let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         let device = devices.GetDefaultAudioEndpoint(eRender, eMultimedia)?;
+        render_info(&device)
+    }
+}
+
+fn render_info(device: &IMMDevice) -> WinResult<(String, String)> {
+    unsafe {
         let raw = device.GetId()?;
         let id = raw.to_string();
         CoTaskMemFree(Some(raw.0.cast()));
@@ -125,6 +131,14 @@ pub fn default_render() -> WinResult<(String, String)> {
             .unwrap_or_default();
         Ok((id?, name))
     }
+}
+
+pub fn render_list() -> WinResult<Vec<(String, String)>> {
+    let _com = Apartment::init()?;
+    Ok(endpoints()?
+        .iter()
+        .filter_map(|d| render_info(d).ok())
+        .collect())
 }
 
 pub fn sessions() -> WinResult<Vec<AudioApp>> {
@@ -410,7 +424,11 @@ mod tests {
         }
         use cpal::traits::{DeviceTrait, HostTrait};
         for d in cpal::default_host().output_devices().unwrap() {
-            println!("endpoint: {:?} {:?}", d.name(), d.default_output_config());
+            println!(
+                "endpoint: {:?} {:?}",
+                d.description(),
+                d.default_output_config()
+            );
         }
         for dev in endpoints().unwrap() {
             let name = unsafe {
@@ -435,7 +453,7 @@ mod tests {
         let stream = cable
             .device
             .build_output_stream(
-                &config.config(),
+                config.config(),
                 |block: &mut [f32], _| block.fill(0.),
                 |_| {},
                 None,

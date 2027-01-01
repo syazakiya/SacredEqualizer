@@ -1,9 +1,8 @@
-//! Spectrum of the Windows default multimedia render endpoint. Only the worker
+//! Spectrum of the selected multimedia render endpoint. Only the worker
 //! owns WASAPI objects; the UI reads a timestamped copy of the last spectrum.
 use crate::spectrum::Spectrum;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
     mpsc::{self, Receiver, RecvTimeoutError, Sender},
 };
 use std::thread;
@@ -13,9 +12,9 @@ use windows::Win32::{
     Media::{
         Audio::{
             AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT,
-            AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, IAudioCaptureClient,
-            IAudioClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, WAVE_FORMAT_PCM,
-            WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eMultimedia, eRender,
+            AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, DEVICE_STATE_ACTIVE,
+            IAudioCaptureClient, IAudioClient, IMMDevice, IMMDeviceEnumerator, IMMEndpoint,
+            MMDeviceEnumerator, WAVE_FORMAT_PCM, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eRender,
         },
         KernelStreaming::{KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE},
         Multimedia::{KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, WAVE_FORMAT_IEEE_FLOAT},
@@ -25,7 +24,7 @@ use windows::Win32::{
         CoUninitialize,
     },
 };
-use windows::core::Result;
+use windows::core::{Interface, PCWSTR, Result};
 
 const STALE: Duration = Duration::from_millis(250);
 const DEVICE_CHECK: Duration = Duration::from_secs(1);
@@ -33,47 +32,61 @@ type Bars = [f32; 40];
 type Latest = Mutex<Option<(Instant, Bars)>>;
 
 pub struct Meter {
-    enabled: AtomicBool,
-    tx: Sender<bool>,
+    target: String,
+    cancel: Option<Sender<()>>,
+    tx: Sender<Request>,
+    latest: Arc<Latest>,
+}
+
+struct Request {
+    id: Vec<u16>,
+    cancel: Receiver<()>,
     latest: Arc<Latest>,
 }
 
 impl Meter {
     pub fn new(wake: impl Fn() + Send + 'static) -> Self {
-        let (tx, rx) = mpsc::channel();
-        let latest = Arc::new(Mutex::new(None));
-        let output = latest.clone();
+        let (tx, rx) = mpsc::channel::<Request>();
         let _ = thread::Builder::new()
             .name("Playback spectrum".into())
             .spawn(move || {
                 if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok() {
-                    while let Ok(on) = rx.recv() {
-                        if on {
-                            monitor(&rx, &output, &wake);
-                            *output.lock().unwrap() = None;
-                        }
+                    while let Ok(request) = rx.recv() {
+                        monitor(&request, &wake);
                     }
                     unsafe { CoUninitialize() };
                 }
             });
         Self {
-            enabled: AtomicBool::new(false),
+            target: String::new(),
+            cancel: None,
             tx,
-            latest,
+            latest: Arc::default(),
         }
     }
 
-    pub fn active(&self, on: bool) {
-        if self.enabled.swap(on, Ordering::Relaxed) != on {
-            if !on {
-                *self.latest.lock().unwrap() = None;
-            }
-            let _ = self.tx.send(on);
+    pub fn follow(&mut self, id: &str) {
+        if self.target == id {
+            return;
+        }
+        self.cancel = None;
+        self.target = id.to_owned();
+        // Separate snapshots so the last packet of the previous device can
+        // never repopulate the new device's FFT, even during a rapid A-B-A.
+        self.latest = Arc::default();
+        if !id.is_empty() {
+            let (tx, cancel) = mpsc::channel();
+            self.cancel = Some(tx);
+            let _ = self.tx.send(Request {
+                id: id.encode_utf16().chain([0]).collect(),
+                cancel,
+                latest: self.latest.clone(),
+            });
         }
     }
 
     pub fn levels(&self) -> Bars {
-        if self.enabled.load(Ordering::Relaxed)
+        if self.cancel.is_some()
             && let Some((time, bars)) = *self.latest.lock().unwrap()
             && time.elapsed() < STALE
         {
@@ -117,26 +130,30 @@ impl Retry {
     }
 }
 
-fn endpoint(devices: &IMMDeviceEnumerator) -> Result<(IMMDevice, Vec<u16>)> {
-    // Loopback is always opened on eRender. Never fall back to an input device.
+fn endpoint(devices: &IMMDeviceEnumerator, id: &[u16]) -> Result<IMMDevice> {
+    // Only render IDs from the active endpoint list may reach loopback.
     unsafe {
-        let device = devices.GetDefaultAudioEndpoint(eRender, eMultimedia)?;
-        let raw = device.GetId()?;
-        let id = raw.as_wide().to_vec();
-        CoTaskMemFree(Some(raw.0.cast()));
-        Ok((device, id))
+        let device = devices.GetDevice(PCWSTR(id.as_ptr()))?;
+        if device.GetState()? != DEVICE_STATE_ACTIVE
+            || device.cast::<IMMEndpoint>()?.GetDataFlow()? != eRender
+        {
+            return Err(E_INVALIDARG.into());
+        }
+        Ok(device)
     }
 }
 
-fn monitor(rx: &Receiver<bool>, latest: &Latest, wake: &dyn Fn()) {
+fn monitor(request: &Request, wake: &dyn Fn()) {
+    let rx = &request.cancel;
+    let latest = &request.latest;
     let mut retry = Retry::default();
-    loop {
+    while matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)) {
         let devices = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) };
         if let Ok(devices) = devices
-            && let Ok((device, id)) = endpoint(&devices)
-            && retry.can_open(&id, Instant::now())
+            && let Ok(device) = endpoint(&devices, &request.id)
+            && retry.can_open(&request.id, Instant::now())
         {
-            let result = capture(&devices, &device, rx, latest, &mut retry, wake);
+            let result = capture(&device, rx, latest, &mut retry, wake);
             *latest.lock().unwrap() = None;
             match result {
                 Ok(End::Disabled) => return,
@@ -161,9 +178,8 @@ enum End {
 }
 
 fn capture(
-    devices: &IMMDeviceEnumerator,
     device: &IMMDevice,
-    rx: &Receiver<bool>,
+    rx: &Receiver<()>,
     latest: &Latest,
     retry: &mut Retry,
     wake: &dyn Fn(),
@@ -200,7 +216,7 @@ fn capture(
         let now = Instant::now();
         if now.duration_since(check) >= DEVICE_CHECK {
             check = now;
-            if !matches!(endpoint(devices), Ok((_, id)) if id == retry.id) {
+            if !matches!(unsafe { device.GetState() }, Ok(DEVICE_STATE_ACTIVE)) {
                 break Ok(End::DeviceChanged);
             }
             if now.duration_since(start) >= Duration::from_secs(60) {
@@ -345,18 +361,29 @@ mod tests {
 
     #[test]
     fn stale_or_disabled_output_is_silent() {
-        let (tx, _rx) = mpsc::channel();
-        let meter = Meter {
-            enabled: AtomicBool::new(true),
+        let (tx, rx) = mpsc::channel();
+        let mut meter = Meter {
+            target: String::new(),
+            cancel: None,
             tx,
-            latest: Arc::new(Mutex::new(Some((Instant::now() - STALE, [1.0; 40])))),
+            latest: Arc::default(),
         };
+        meter.follow("USB");
+        let old = rx.recv().unwrap();
+        *meter.latest.lock().unwrap() = Some((Instant::now() - STALE, [1.0; 40]));
         assert_eq!(meter.levels(), [0.0; 40]);
         *meter.latest.lock().unwrap() = Some((Instant::now(), [0.3; 40]));
         assert_eq!(meter.levels(), [0.3; 40]);
-        meter.active(false);
+        meter.follow("Speakers");
+        assert!(matches!(
+            old.cancel.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+        *old.latest.lock().unwrap() = Some((Instant::now(), [1.0; 40]));
         assert_eq!(meter.levels(), [0.0; 40]);
-        meter.active(true);
+        meter.follow("");
+        assert_eq!(meter.levels(), [0.0; 40]);
+        meter.follow("USB");
         assert_eq!(meter.levels(), [0.0; 40]);
     }
 
