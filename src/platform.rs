@@ -33,7 +33,7 @@ const INSTALL_HASH: &str = "7403BE7427BBE1936A40DDED082829B6E217FC4F5990FEE5CBA5
 pub const CABLE_ZIP: &str = "VBCABLE_Driver_Pack46.zip";
 const CABLE_URL: &str = "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack46.zip";
 const CABLE_HASH: &str = "BC44E8974191A5A2427D6C979E2DAB08DBB09925F3F435DFA2F0BA3E45B6EB90";
-pub const TITLE: &str = "Sacred Equalizer 2.1.11 · Rust";
+pub const TITLE: &str = concat!("Sacred Equalizer ", env!("CARGO_PKG_VERSION"), " · Rust");
 
 fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
     s.as_ref().encode_wide().chain(Some(0)).collect()
