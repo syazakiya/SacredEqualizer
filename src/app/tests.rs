@@ -75,6 +75,84 @@ fn settings_languages_and_presets_are_clickable() {
 }
 
 #[test]
+fn lowering_bass_by_drag_and_double_click_keeps_volume_warnings_armed() {
+    let mut h = Harness::new();
+    let original = h.app.settings.mix;
+    let drag = |h: &mut Harness, dy: f32| {
+        let start = pos2(132., 155.);
+        let end = start + vec2(0., dy);
+        h.frame(vec![Event::PointerMoved(start)]);
+        h.frame(vec![Event::PointerButton {
+            pos: start,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        }]);
+        h.frame(vec![Event::PointerMoved(end)]);
+        h.frame(vec![Event::PointerButton {
+            pos: end,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }]);
+    };
+    drag(&mut h, -50.);
+    assert_eq!(h.app.settings.mix.bass, 16);
+    drag(&mut h, 30.);
+    assert!(h.app.dialog.is_none());
+    assert_eq!(h.app.settings.mix.bass, 10);
+    h.click(132., 155.);
+    h.click(132., 155.);
+    assert!(h.app.dialog.is_none());
+    assert_eq!(
+        h.app.settings.mix,
+        Mix {
+            bass: 0,
+            ..original
+        }
+    );
+    assert!(h.app.settings.opts.warnings && !h.app.allow);
+    h.app.edit(Mix {
+        master: 12,
+        ..h.app.settings.mix
+    });
+    assert!(h.app.dialog.is_some());
+}
+
+#[test]
+fn bass_cut_in_apo_keeps_target_and_cancels_steps_on_bypass() {
+    let mut h = Harness::new();
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    std::fs::write(dir.join("config.txt"), b"# test\r\n").unwrap();
+    let high = Mix {
+        bass: 24,
+        ..Mix::default()
+    };
+    h.app.settings.mix = high;
+    h.app.apo = Some(Apo::connect(dir, high).unwrap());
+    let target = Mix::default();
+    h.app.edit(target);
+    assert!(h.app.dialog.is_none());
+    h.app.flush().unwrap();
+    let intermediate = Apo::detect(dir).unwrap().unwrap().current();
+    assert!((1..24).contains(&intermediate.bass));
+    assert_eq!(h.app.settings.mix, target);
+    h.app.edit(Mix {
+        enabled: false,
+        ..target
+    });
+    let dialog = h
+        .app
+        .dialog
+        .take()
+        .expect("live profile still has compensation");
+    h.app.perform(dialog.task.unwrap()).unwrap();
+    assert!(h.app.apply_at.is_none());
+    assert!(!Apo::detect(dir).unwrap().unwrap().current().enabled);
+}
+
+#[test]
 fn gain_requires_permission_and_modal_blocks_the_eq() {
     let mut h = Harness::new();
     let original = h.app.settings.mix;

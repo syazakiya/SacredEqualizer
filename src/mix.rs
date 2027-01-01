@@ -142,7 +142,43 @@ impl Mix {
     pub fn boosted(&self) -> bool {
         self.enabled && (self.master > 0 || !self.auto || self.peak() + self.preamp() as f64 > 0.)
     }
+    pub fn lowers_bass_only(&self, next: Self) -> bool {
+        // At zero both curves are identical. A curve switch at a nonzero
+        // setting can raise individual frequencies even as the dial goes down.
+        next.bass < self.bass
+            && (next.bass == 0 || self.legacy_bass == next.legacy_bass)
+            && next
+                == Self {
+                    bass: next.bass,
+                    legacy_bass: next.legacy_bass,
+                    ..*self
+                }
+    }
+
+    /// APO reloads a whole profile at once. Release compensation in small
+    /// increments, each a valid profile that can be read back after interruption.
+    pub fn system_step(&self, target: Self) -> Self {
+        if self.enabled && self.lowers_bass_only(target) {
+            let limit = self.system_preamp() + 3;
+            for bass in target.bass..self.bass {
+                let step = if bass == target.bass {
+                    target
+                } else {
+                    Self { bass, ..*self }
+                };
+                if step.system_preamp() <= limit {
+                    return step;
+                }
+            }
+        }
+        target
+    }
     pub fn needs_warning(&self, next: Self, system: bool) -> bool {
+        // Reducing bass can return headroom to the other frequencies. Both
+        // backends ease that change without granting permission for later edits.
+        if self.lowers_bass_only(next) {
+            return false;
+        }
         let jump = next.level(system) - self.level(system);
         let lowering = next.enabled && self.enabled && next.master < self.master && jump <= 0;
         jump >= 6
@@ -203,6 +239,80 @@ mod tests {
         assert_eq!(m.reserve(), 11);
         assert_eq!(Mix::decode(&m.encode()).unwrap(), m);
         assert!(Mix::decode(&m.encode().replace(",6,", ",25,")).is_err());
+    }
+    #[test]
+    fn bass_cut_does_not_authorize_other_gain_changes() {
+        for system in [false, true] {
+            for auto in [false, true] {
+                for master in [0, 4] {
+                    let high = Mix {
+                        bass: 24,
+                        master,
+                        auto,
+                        drive_version: if system { 4 } else { 0 },
+                        ..Mix::default().tone(1)
+                    };
+                    for bass in [23, 10, 0] {
+                        let low = Mix { bass, ..high };
+                        assert!(!high.needs_warning(low, system));
+                        assert!(high.needs_warning(Mix { master: 18, ..low }, system));
+                        assert!(high.needs_warning(
+                            Mix {
+                                bands: [12; 10],
+                                ..low
+                            },
+                            system
+                        ));
+                    }
+                }
+            }
+        }
+        let high = Mix {
+            bass: 20,
+            ..Mix::default()
+        };
+        assert!(high.needs_warning(
+            Mix {
+                bass: 0,
+                auto: false,
+                ..high
+            },
+            false
+        ));
+        assert!(high.needs_warning(
+            Mix {
+                enabled: false,
+                bass: 0,
+                ..high
+            },
+            true
+        ));
+    }
+
+    #[test]
+    fn bass_recovery_limits_each_system_preamp_step() {
+        for auto in [true, false] {
+            for legacy_bass in [true, false] {
+                let mut live = Mix {
+                    bass: 24,
+                    auto,
+                    legacy_bass,
+                    ..Mix::default()
+                };
+                let target = Mix {
+                    bass: 0,
+                    legacy_bass: false,
+                    ..live
+                };
+                while live != target {
+                    let step = live.system_step(target);
+                    assert!(step.bass < live.bass && step.bass >= target.bass);
+                    assert!(step.system_preamp() - live.system_preamp() <= 3);
+                    assert!(step.peak() + step.system_preamp() as f64 <= 0.);
+                    live = step;
+                }
+            }
+        }
     }
     #[test]
     fn dry_system_output_is_bounded_even_without_auto() {

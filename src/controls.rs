@@ -42,7 +42,8 @@ impl Controls {
         let mut next = mix;
         if let Some(value) = self.bass.show(ui, opts, Control::Bass, mix.bass) {
             next.bass = value;
-            next.legacy_bass = false;
+            // A reduction must not also move the boost to a different frequency.
+            next.legacy_bass = mix.legacy_bass && value > 0 && value < mix.bass;
         }
         let mut master_ui = ui.new_child(
             egui::UiBuilder::new()

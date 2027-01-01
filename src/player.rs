@@ -84,16 +84,22 @@ struct Bank {
     filters: [Biquad; 12],
     count: usize,
     gain: f64,
+    target_gain: f64,
+    release_factor: f64,
     limiter: Limiter,
 }
 
 impl Bank {
     fn new(mix: Mix, rate: u32) -> Self {
+        let gain = 10_f64.powf((mix.master.min(0) - mix.reserve()) as f64 / 20.0);
         let mut bank = Self {
             mix,
             filters: [Biquad::default(); 12],
             count: 0,
-            gain: 10_f64.powf((mix.master.min(0) - mix.reserve()) as f64 / 20.0),
+            gain,
+            target_gain: gain,
+            // At most 30 dB/s when a bass cut releases automatic attenuation.
+            release_factor: 10_f64.powf(30.0 / (20.0 * rate as f64)),
             limiter: Limiter::new(mix.master.clamp(0, 48) as f64 / 48.0),
         };
         if !mix.enabled {
@@ -131,6 +137,9 @@ impl Bank {
             let peak = frame[0].abs().max(frame[1].abs()).max(1.0);
             return frame.map(|s| s / peak);
         }
+        if self.gain < self.target_gain {
+            self.gain = (self.gain * self.release_factor).min(self.target_gain);
+        }
         let mut filtered = frame.map(|s| s * self.gain);
         for filter in &mut self.filters[..self.count] {
             filter.process(&mut filtered);
@@ -159,10 +168,7 @@ impl CableDsp {
     }
 
     pub fn transition(&mut self, next: Self) {
-        if self.0.current.mix != next.0.current.mix {
-            self.0.previous = Some(std::mem::replace(&mut self.0.current, next.0.current));
-            self.0.remaining = self.0.rate / 50;
-        }
+        self.0.transition(next.0.current);
     }
 
     pub fn process(&mut self, stereo: &mut [f32; 2]) {
@@ -184,12 +190,24 @@ impl Processor {
 
     fn apply(&mut self, mix: Mix) {
         if self.previous.is_none() && mix != self.current.mix {
-            self.previous = Some(std::mem::replace(
-                &mut self.current,
-                Bank::new(mix, self.rate),
-            ));
-            self.remaining = self.rate / 50; // 20 ms linear crossfade
+            self.transition(Bank::new(mix, self.rate));
         }
+    }
+
+    fn transition(&mut self, mut next: Bank) {
+        if self.current.mix == next.mix {
+            return;
+        }
+        // Start the new curve at the current attenuation. Continuing from the
+        // actual gain also keeps a second quick adjustment from skipping the ramp.
+        if next.mix.enabled
+            && (self.current.mix.lowers_bass_only(next.mix)
+                || self.current.gain < self.current.target_gain)
+        {
+            next.gain = next.gain.min(self.current.gain);
+        }
+        self.previous = Some(std::mem::replace(&mut self.current, next));
+        self.remaining = self.rate / 50; // 20 ms filter crossfade
     }
 
     fn frame(&mut self, input: [f32; 2]) -> [f32; 2] {
@@ -825,6 +843,37 @@ mod tests {
             ..Mix::default()
         };
         assert_eq!(Bank::new(high, 8000).count, 7);
+    }
+
+    #[test]
+    fn bass_cut_releases_headroom_gradually_for_files_and_cable() {
+        let high = Mix {
+            bass: 24,
+            ..Mix::default()
+        };
+        let mut file = Processor::new(RATE, high);
+        let mut cable = CableDsp::new(RATE, high);
+        let mut last = file.current.gain;
+        for bass in [10, 0] {
+            let next = Mix { bass, ..high };
+            file.apply(next);
+            cable.transition(CableDsp::new(RATE, next));
+            assert_eq!(file.current.gain, last);
+            for _ in 0..RATE / 10 {
+                let mut frame = [0.1, -0.1];
+                let expected = file.frame(frame);
+                cable.process(&mut frame);
+                assert_eq!(frame, expected);
+                let gain = file.current.gain;
+                assert!(gain >= last && gain <= last * 1.00008);
+                last = gain;
+            }
+        }
+        assert!(last < 1.);
+        for _ in 0..RATE {
+            file.frame([0.; 2]);
+        }
+        assert_eq!(file.current.gain, 1.);
     }
 
     #[test]

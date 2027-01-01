@@ -87,6 +87,7 @@ impl Preview {
             Some("settings") => Some(Page::Settings),
             Some("presets") => Some(Page::Presets),
             Some("windows") => Some(Page::Windows),
+            Some("about") => Some(Page::About),
             Some("cable") => Some(Page::Cable),
             _ => None,
         };
@@ -239,6 +240,10 @@ impl Studio {
             return Ok(());
         }
         self.flush()?;
+        // Do not replace the requested dial position with an intermediate APO step.
+        if self.apply_at.is_some() {
+            return Ok(());
+        }
         let profile = match dir.map(|p| Apo::detect(&p)).transpose() {
             Ok(profile) => {
                 self.uncertain_apo = false;
@@ -305,7 +310,7 @@ impl Studio {
         let Some(profile) = &mut self.apo else {
             return Ok(());
         };
-        let m = self.settings.mix;
+        let m = profile.current().system_step(self.settings.mix);
         let result = if m.uses_system_effect() && !platform::module_ready() {
             Err(self.settings.opts.t("Модуль Sacred Master недоступен. Подключите его заново или отключите усилитель.").into())
         } else {
@@ -314,6 +319,8 @@ impl Studio {
         if result.is_err() {
             self.settings.mix = profile.current();
             self.sync_audio();
+        } else if m != self.settings.mix {
+            self.apply_at = Some(Instant::now() + Duration::from_millis(100));
         }
         result
     }
@@ -361,7 +368,14 @@ impl Studio {
         if m == current {
             return;
         }
-        if current.needs_warning(m, self.apo.is_some()) && self.warn(Task::Edit(m)) {
+        // During a gradual APO release the dial is already at its target. Check
+        // other edits against the live profile too, especially bypass and reset.
+        let live_risk = !current.lowers_bass_only(m)
+            && self.apo.as_ref().is_some_and(|profile| {
+                let live = profile.current();
+                live.lowers_bass_only(current) && live.needs_warning(m, true)
+            });
+        if (current.needs_warning(m, self.apo.is_some()) || live_risk) && self.warn(Task::Edit(m)) {
             return;
         }
         if let Err(e) = self.commit(m) {
