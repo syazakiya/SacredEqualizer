@@ -24,9 +24,75 @@ fn take_press(input: &mut InputState, modifiers: Modifiers, key: Key) -> bool {
     });
     pressed
 }
+fn playback_key(ctx: &Context) -> Option<i32> {
+    // Focused faders use both horizontal arrows, including modified presses.
+    let focused_widget = ctx.wants_keyboard_input();
+    ctx.input_mut(|i| {
+        if !i.focused {
+            return None;
+        }
+        if take_press(i, Modifiers::NONE, Key::Space) {
+            return Some(0);
+        }
+        if focused_widget {
+            return None;
+        }
+        let previous = take_press(i, Modifiers::CTRL, Key::ArrowLeft);
+        let next = take_press(i, Modifiers::CTRL, Key::ArrowRight);
+        (previous != next).then_some(if previous { -1 } else { 1 })
+    })
+}
+fn can_play(local: bool, remote: Option<&crate::media::Info>, delta: i32) -> bool {
+    local
+        || remote.is_some_and(|r| match delta {
+            -1 => r.can_previous,
+            0 => r.can_toggle,
+            1 => r.can_next,
+            _ => false,
+        })
+}
 fn stamp(s: f64) -> String {
     let sec = s as u64;
     format!("{}:{:02}", sec / 60, sec % 60)
+}
+fn metadata_tip(ui: &Ui, area: Rect, text: &str, font: FontId, color: Color32) {
+    let id = ui.id().with(("metadata", area.top() as i32));
+    let response = ui.interact(area, id, Sense::hover());
+    if response.hovered() {
+        // Match art::line's layout so we can reuse egui's cached truncation result.
+        let mut job =
+            text::LayoutJob::simple_singleline(text.replace(['\r', '\n'], " "), font, color);
+        job.wrap = text::TextWrapping::truncate_at_width(area.width());
+        let galley = ui.painter().layout_job(job);
+        if galley.elided {
+            response.on_hover_text(galley.text());
+        }
+    }
+}
+fn seek_input(ui: &Ui, rail: Rect, len: f64, fraction: &mut f32) -> Option<f64> {
+    if !ui.is_enabled() || !len.is_finite() || len <= 0. {
+        return None;
+    }
+    let response = ui
+        .interact(rail, Id::new("seek"), Sense::click_and_drag())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let commit = response.clicked_by(PointerButton::Primary)
+        || response.drag_stopped_by(PointerButton::Primary);
+    let adjusting =
+        commit || (response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down()));
+    let pt = if adjusting {
+        response.interact_pointer_pos()?
+    } else {
+        response.hover_pos()?
+    };
+    let target = ((pt.x - rail.left()) / rail.width()).clamp(0., 1.);
+    let seconds = len * f64::from(target);
+    if adjusting {
+        *fraction = target;
+    } else {
+        response.on_hover_text_at_pointer(stamp(seconds + 0.0001));
+    }
+    commit.then_some(seconds)
 }
 fn decode(ctx: &Context, bytes: &[u8]) -> Option<TextureHandle> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
@@ -79,23 +145,22 @@ impl Studio {
             return self.playback(Task::Toggle);
         }
         if let Some(r) = &self.media
-            && r.info().is_some()
+            && can_play(false, r.info().as_ref(), delta)
         {
             if delta != 0 {
                 r.skip(delta);
             } else {
                 r.toggle();
             }
-            return Ok(());
         }
-        self.pick()
+        Ok(())
     }
     pub(super) fn shortcuts(&mut self, ctx: &Context) -> Result<(), String> {
         if ctx.input_mut(|i| take_press(i, Modifiers::CTRL, Key::O)) {
             return self.pick();
         }
-        if ctx.input_mut(|i| take_press(i, Modifiers::NONE, Key::Space)) {
-            return self.play(0);
+        if let Some(delta) = playback_key(ctx) {
+            return self.play(delta);
         }
         let files = ctx.input(|i| i.raw.dropped_files.clone());
         if !files.is_empty() {
@@ -130,16 +195,19 @@ impl Studio {
         let playing = remote
             .as_ref()
             .map_or_else(|| self.player.playing(), |r| r.playing);
-        let can = remote
-            .as_ref()
-            .map_or([true; 3], |r| [r.can_previous, r.can_toggle, r.can_next]);
-        for (i, (glyph, key)) in [
-            ("\u{E892}", "Предыдущий трек"),
+        let idle = !local && remote.is_none();
+        for (i, (glyph, tip)) in [
+            ("\u{E892}", format!("{} (Ctrl+←)", o.t("Предыдущий трек"))),
             (
                 if playing { "\u{E769}" } else { "\u{E768}" },
-                "Воспроизвести или приостановить",
+                o.t(if idle {
+                    "Открыть музыку (Ctrl+O)"
+                } else {
+                    "Воспроизвести или приостановить"
+                })
+                .to_owned(),
             ),
-            ("\u{E893}", "Следующий трек"),
+            ("\u{E893}", format!("{} (Ctrl+→)", o.t("Следующий трек"))),
         ]
         .into_iter()
         .enumerate()
@@ -150,9 +218,14 @@ impl Studio {
                     .id_salt(("transport", i))
                     .max_rect(rect(x, 565., 40., 40.)),
             );
-            if !can[i] {
+            let delta = i as i32 - 1;
+            let open = idle && delta == 0;
+            if !open && !can_play(local, remote.as_ref(), delta) {
                 target.disable();
-                target.set_opacity(0.4);
+                // Preserve the original idle panel; dim unsupported session controls only.
+                if !idle {
+                    target.set_opacity(0.4);
+                }
             }
             if icon(
                 &mut target,
@@ -160,10 +233,14 @@ impl Studio {
                 565.,
                 glyph,
                 if i == 1 { 19. } else { 16. },
-                o.t(key),
+                &tip,
                 if i == 1 { o.accent() } else { CLEAR },
             ) {
-                self.play(i as i32 - 1)?;
+                if open {
+                    self.pick()?;
+                } else {
+                    self.play(delta)?;
+                }
             }
         }
         let art = remote.as_ref().and_then(|r| r.cover.as_ref());
@@ -239,38 +316,32 @@ impl Studio {
                 false,
             )
         };
-        line(
-            ui,
-            rect(238., 559., 291., 23.),
-            &title,
-            bold(14.),
-            LIGHT,
-            false,
-        );
-        line(
-            ui,
-            rect(238., 582., 291., 22.),
-            &artist,
-            FontId::proportional(12.),
-            MUTED,
-            false,
-        );
-        if !switch {
-            line(
-                ui,
-                rect(773., 555., 220., 28.),
-                &source,
-                bold(13.),
+        for (area, text, font, color) in [
+            (rect(238., 559., 291., 23.), &title, bold(14.), LIGHT),
+            (
+                rect(238., 582., 291., 22.),
+                &artist,
+                FontId::proportional(12.),
                 MUTED,
-                true,
-            );
-        } else if !source.is_empty()
-            && button(ui, rect(773., 555., 220., 28.), &source, CLEAR, MUTED)
-        {
-            if local {
-                self.player.close();
-            } else if let Some(r) = &self.media {
-                r.switch();
+            ),
+        ] {
+            line(ui, area, text, font.clone(), color, false);
+            metadata_tip(ui, area, text, font, color);
+        }
+        if !source.is_empty() {
+            let area = rect(773., 555., 220., 28.);
+            if switch {
+                if button(ui, area, &source, CLEAR, MUTED) {
+                    if local {
+                        self.player.close();
+                    } else if let Some(r) = &self.media {
+                        r.switch();
+                    }
+                }
+                metadata_tip(ui, area.shrink2(vec2(5., 0.)), &source, bold(13.), MUTED);
+            } else {
+                line(ui, area, &source, bold(13.), MUTED, true);
+                metadata_tip(ui, area, &source, bold(13.), MUTED);
             }
         }
         let rail = rect(540., 586., 445., 20.);
@@ -279,23 +350,11 @@ impl Studio {
         } else {
             0.
         };
-        if seek && len > 0. {
-            let response = ui
-                .interact(rail, Id::new("seek"), Sense::click_and_drag())
-                .on_hover_cursor(CursorIcon::PointingHand);
-            if (response.is_pointer_button_down_on()
-                || response.clicked()
-                || response.drag_stopped())
-                && let Some(pt) = ui.input(|i| i.pointer.latest_pos())
-            {
-                fraction = ((pt.x - rail.left()) / rail.width()).clamp(0., 1.);
-                if response.clicked() || response.drag_stopped() {
-                    if local {
-                        self.player.seek(fraction as f64 * len)?;
-                    } else if let Some(r) = &self.media {
-                        r.seek(fraction as f64 * len);
-                    }
-                }
+        if seek && let Some(seconds) = seek_input(ui, rail, len, &mut fraction) {
+            if local {
+                self.player.seek(seconds)?;
+            } else if let Some(r) = &self.media {
+                r.seek(seconds);
             }
         }
         label(
@@ -348,9 +407,14 @@ mod tests {
     #[test]
     fn transport_shortcuts_fire_once_per_press_with_exact_modifiers() {
         let ctx = Context::default();
-        for (key, required) in [(Key::Space, Modifiers::NONE), (Key::O, Modifiers::CTRL)] {
+        for (key, required) in [
+            (Key::Space, Modifiers::NONE),
+            (Key::O, Modifiers::CTRL),
+            (Key::ArrowLeft, Modifiers::CTRL),
+            (Key::ArrowRight, Modifiers::CTRL),
+        ] {
             // On Windows egui reports both Ctrl and the platform command modifier.
-            let mods = if key == Key::O {
+            let mods = if required.ctrl {
                 Modifiers::CTRL | Modifiers::COMMAND
             } else {
                 required
@@ -386,5 +450,131 @@ mod tests {
                 frame(mods | extra, false, false);
             }
         }
+    }
+
+    #[test]
+    fn track_shortcuts_leave_slider_keys_alone() {
+        for (key, delta) in [(Key::ArrowLeft, -1), (Key::ArrowRight, 1)] {
+            for (focused, modifiers, expected) in [
+                (false, Modifiers::CTRL, Some(delta)),
+                (false, Modifiers::NONE, None),
+                (true, Modifiers::CTRL, None),
+            ] {
+                let input = RawInput {
+                    events: vec![Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    }],
+                    ..Default::default()
+                };
+                let _ = Context::default().run(input, |ctx| {
+                    if focused {
+                        ctx.memory_mut(|m| m.request_focus(Id::new("slider")));
+                    }
+                    assert_eq!(playback_key(ctx), expected);
+                    assert_eq!(ctx.input(|i| i.key_pressed(key)), expected.is_none());
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn playback_respects_session_capabilities() {
+        let remote = crate::media::Info {
+            can_next: true,
+            ..Default::default()
+        };
+        for delta in [-1, 0, 1] {
+            assert!(!can_play(false, None, delta));
+            assert!(can_play(true, None, delta));
+            assert_eq!(can_play(false, Some(&remote), delta), delta == 1);
+        }
+    }
+
+    // Headless egui needs one frame for hit testing and one to size the tooltip.
+    fn hover_text(mut show: impl FnMut(&Ui, Rect)) -> Vec<String> {
+        let ctx = Context::default();
+        let area = rect(50., 50., 100., 20.);
+        let mut output = FullOutput::default();
+        for frame in 0..4 {
+            let input = RawInput {
+                events: if frame == 0 {
+                    vec![Event::PointerMoved(area.center())]
+                } else {
+                    vec![]
+                },
+                time: Some(frame as f64),
+                ..Default::default()
+            };
+            output = ctx.run(input, |ctx| {
+                CentralPanel::default().show(ctx, |ui| show(ui, area));
+            });
+        }
+        output
+            .shapes
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn only_truncated_metadata_gets_a_tooltip() {
+        let tips = |text: &str| {
+            hover_text(|ui, area| {
+                metadata_tip(ui, area, text, FontId::proportional(14.), LIGHT);
+            })
+        };
+        assert!(tips("Track").is_empty());
+        let title = "Very long track title with additional credits";
+        assert_eq!(tips(title), [title]);
+    }
+
+    #[test]
+    fn hover_previews_time_without_seeking_or_moving_playhead() {
+        let tips = |len| {
+            hover_text(|ui, area| {
+                let mut fraction = 0.25;
+                assert_eq!(seek_input(ui, area, len, &mut fraction), None);
+                assert_eq!(fraction, 0.25);
+            })
+        };
+        assert_eq!(tips(180.), ["1:30"]);
+        assert!(tips(0.).is_empty());
+    }
+
+    #[test]
+    fn drag_previews_until_release_and_clamps_outside_the_rail() {
+        let ctx = Context::default();
+        let rail = rect(50., 50., 100., 20.);
+        let frame = |event| {
+            let mut result = (0.25, None);
+            let input = RawInput {
+                events: vec![event],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    result.1 = seek_input(ui, rail, 180., &mut result.0);
+                });
+            });
+            result
+        };
+        let click = |pos, pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        let end = rail.right_center() + vec2(20., 0.);
+        frame(Event::PointerMoved(rail.center()));
+        assert_eq!(frame(click(rail.center(), true)), (0.5, None));
+        assert_eq!(frame(Event::PointerMoved(end)), (1., None));
+        assert_eq!(frame(click(end, false)), (1., Some(180.)));
     }
 }
